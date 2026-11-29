@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+// Ballast v2 callback contract: deploy on Base (8453).
+// Every plan is a vault account in this hub with its own USDC and asset balances (no shares).
+// An asset's brain on Reactive calls execute(); the hub buys for every due vault of that asset
+// in one pooled Uniswap v3 swap, guarded by the Chainlink price, and splits the output pro rata.
+// Design: docs/V2_DESIGN.md.
+
+import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
+import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
+
+interface IERC20V2 {
+    function balanceOf(address account_) external view returns (uint256);
+    function transfer(address to_, uint256 amount_) external returns (bool);
+    function transferFrom(address from_, address to_, uint256 amount_) external returns (bool);
+}
+
+interface IUniswapV3PoolV2 {
+    function swap(address recipient_, bool zeroForOne_, int256 amountSpecified_, uint160 sqrtPriceLimitX96_,
+        bytes calldata data_) external returns (int256 amount0_, int256 amount1_);
+}
+
+interface IAggregatorV2 {
+    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
+}
+
+contract VaultHub is AbstractCallback {
+    error NotAdmin(address caller_);
+    error NotGuardian(address caller_);
+    error NotVaultOwner(uint256 vaultId_, address caller_);
+    error NotSelf(address caller_);
+    error NotPool(address caller_);
+    error BadAsset(uint32 assetId_);
+    error BadPlan();
+    error TooLittleOut(uint256 out_, uint256 minOut_);
+    error StaleOracle(uint256 updatedAt_);
+    error Insufficient(uint256 have_, uint256 want_);
+
+    event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_);
+    event VaultCreated(uint256 indexed vaultId_, address indexed owner_, uint32 indexed assetId_, uint256 amount_,
+        uint64 interval_, uint8 mode_);
+    event PlanUpdated(uint256 indexed vaultId_);
+    event Deposited(uint256 indexed vaultId_, address indexed from_, uint256 usdc_);
+    event Withdrawn(uint256 indexed vaultId_, address indexed to_, uint256 usdc_, uint256 asset_);
+    event Bought(uint256 indexed vaultId_, uint256 indexed round_, uint256 usdcIn_, uint256 assetOut_,
+        uint256 multX100_, uint256 fee_);
+    event Held(uint256 indexed vaultId_, uint256 indexed round_);    // Gated mode, downtrend: period skipped
+    event BatchDone(uint32 indexed assetId_, uint256 indexed round_, uint256 nextCursor_, bool more_);
+    event Skipped(uint32 indexed assetId_, uint256 indexed round_, uint256 cursor_, uint8 reason_);
+
+    uint8 public constant ACCUMULATE = 1;   // always buy, sized by the dial
+    uint8 public constant GATED = 2;        // buy only while the trend is up
+
+    uint8 public constant DUPLICATE = 1;
+    uint8 public constant PAUSED = 2;
+    uint8 public constant BATCH_FAILED = 3;
+
+    uint256 public constant MAX_FEE_BPS = 50;
+    uint256 public constant MAX_ORACLE_AGE = 2 hours;
+    uint256 public constant MIN_BUY = 1e5;            // 0.10 USDC: smaller buys are not worth a swap
+    uint256 public constant CAP_WINDOW = 30 days;
+    uint64 public constant MIN_INTERVAL = 2 hours;    // about one Cron10000 tick
+    uint160 private constant MIN_SQRT_PLUS_ONE = 4295128740;
+    uint160 private constant MAX_SQRT_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
+
+    struct Asset {
+        address token;
+        address pool;
+        address oracle;            // Chainlink <asset>/USD, 8 decimals
+        uint8 decimals;            // asset token decimals
+        bool usdcIsToken0;
+        uint16 slippageBps;
+        bool listed;
+    }
+
+    struct Vault {
+        address owner;
+        uint32 assetId;
+        uint8 mode;
+        bool paused;
+        uint16 perPct;             // multiplier (x100) added per 1% below the average
+        uint16 maxMult;            // x100, ceiling
+        uint16 overheat;           // percent above the average where buys shrink
+        uint64 interval;
+        uint64 nextDue;
+        uint64 windowStart;
+        uint128 amount;            // USDC (6 decimals) per period, before the dial
+        uint128 monthlyCap;        // USDC per 30 days, 0 = none
+        uint128 spentInWindow;
+        uint256 usdc;
+        uint256 asset;
+    }
+
+    struct Plan {
+        uint128 amount;
+        uint64 interval;
+        uint128 monthlyCap;
+        uint8 mode;
+        uint16 perPct;
+        uint16 maxMult;
+        uint16 overheat;
+    }
+
+    address public immutable usdc;
+    address public admin;
+    address public guardian;
+    bool public paused;
+    uint16 public feeBps = 10;
+    uint16 public batchSize = 20;             // about 75k gas per vault on the live pools: ~1.6M per batch
+    uint256 public feesAccrued;
+
+    uint32 public assetCount;
+    mapping(uint32 => Asset) public assets;
+    mapping(uint32 => uint256[]) internal _assetVaults;
+    uint256 public vaultCount;
+    mapping(uint256 => Vault) internal vaults;
+    mapping(bytes32 => bool) public batchDone;
+    address private _swapPool;                 // set only while runBatch is swapping
+
+    // `payable` so the hub can be funded for callback payments at deployment.
+    // callbackProxy_: Reactive's callback proxy on Base. callbackSender_: the brain allowed to call execute().
+    constructor(IPayable callbackProxy_, address callbackSender_, address usdc_)
+        payable
+        AbstractCallback(callbackProxy_, callbackSender_)
+    {
+        usdc = usdc_;
+        admin = msg.sender;
+        guardian = msg.sender;
+    }
+
+    modifier onlyAdmin() {
+        if (msg.sender != admin) revert NotAdmin(msg.sender);
+        _;
+    }
+
+    modifier onlyVaultOwner(uint256 id_) {
+        if (vaults[id_].owner != msg.sender) revert NotVaultOwner(id_, msg.sender);
+        _;
+    }
+
+    // ---------------------------------------------------------------- users
+
+    function createVault(uint32 assetId_, Plan calldata plan_, uint256 deposit_) external returns (uint256 id) {
+        if (!assets[assetId_].listed) revert BadAsset(assetId_);
+        _checkPlan(plan_);
+        id = ++vaultCount;
+        Vault storage v = vaults[id];
+        v.owner = msg.sender;
+        v.assetId = assetId_;
+        _setPlan(v, plan_);
+        v.nextDue = uint64(block.timestamp);          // first buy at the next execution
+        v.windowStart = uint64(block.timestamp);
+        _assetVaults[assetId_].push(id);
+        emit VaultCreated(id, msg.sender, assetId_, plan_.amount, plan_.interval, plan_.mode);
+        if (deposit_ > 0) _deposit(id, deposit_);
+    }
+
+    /// @notice Anyone can add USDC to a vault (gift plans); it belongs to the vault's owner.
+    function deposit(uint256 id_, uint256 amount_) external {
+        if (vaults[id_].owner == address(0)) revert BadPlan();
+        _deposit(id_, amount_);
+    }
+
+    /// @notice The owner takes out USDC and the bought asset at any time, even while execution is paused.
+    function withdraw(uint256 id_, uint256 usdc_, uint256 asset_, address to_) external onlyVaultOwner(id_) {
+        Vault storage v = vaults[id_];
+        if (usdc_ > v.usdc) revert Insufficient(v.usdc, usdc_);
+        if (asset_ > v.asset) revert Insufficient(v.asset, asset_);
+        v.usdc -= usdc_;
+        v.asset -= asset_;
+        if (usdc_ > 0) _send(usdc, to_, usdc_);
+        if (asset_ > 0) _send(assets[v.assetId].token, to_, asset_);
+        emit Withdrawn(id_, to_, usdc_, asset_);
+    }
+
+    function updatePlan(uint256 id_, Plan calldata plan_) external onlyVaultOwner(id_) {
+        _checkPlan(plan_);
+        _setPlan(vaults[id_], plan_);
+        emit PlanUpdated(id_);
+    }
+
+    function setVaultPaused(uint256 id_, bool paused_) external onlyVaultOwner(id_) {
+        vaults[id_].paused = paused_;
+        emit PlanUpdated(id_);
+    }
+
+    // ---------------------------------------------------------------- execution
+
+    /// @notice Entry point for the asset brain's callback. The network replaces `rc` with the brain's address.
+    function execute(address rc, uint32 assetId, uint256 round, int256 distanceBps, bool trendUp, uint256 cursor)
+        external
+        onlyServiceProvider
+        onlyCallbackSender(rc)
+    {
+        bytes32 key = keccak256(abi.encode(assetId, round, cursor));
+        if (batchDone[key]) { emit Skipped(assetId, round, cursor, DUPLICATE); return; }
+        if (paused) { emit Skipped(assetId, round, cursor, PAUSED); return; }
+        try this.runBatch(assetId, round, distanceBps, trendUp, cursor) returns (uint256 next, bool more) {
+            batchDone[key] = true;
+            emit BatchDone(assetId, round, next, more);
+        } catch {
+            // Nothing was charged and every vault is still due: the next tick retries.
+            emit Skipped(assetId, round, cursor, BATCH_FAILED);
+        }
+    }
+
+    struct Batch {
+        uint256[] ids;
+        uint256[] nets;
+        uint256[] mults;
+        uint256[] fees;
+        uint256 n;
+        uint256 total;
+    }
+
+    /// @notice One batch, atomic: sizing, one swap, pro rata split. Self-call only, so a failed swap or a stale
+    /// oracle reverts the whole batch and execute() records a skip instead.
+    function runBatch(uint32 assetId_, uint256 round_, int256 distanceBps_, bool trendUp_, uint256 cursor_)
+        external
+        returns (uint256 next, bool more)
+    {
+        if (msg.sender != address(this)) revert NotSelf(msg.sender);
+        Asset memory a = assets[assetId_];
+        if (!a.listed) revert BadAsset(assetId_);
+        uint256 len = _assetVaults[assetId_].length;
+        next = cursor_ + batchSize;
+        if (next > len) next = len;
+        more = next < len;
+        Batch memory b = _collect(assetId_, round_, distanceBps_, trendUp_, cursor_, next);
+        if (b.total == 0) return (next, more);
+        _distribute(b, round_, _swapUsdcForAsset(a, b.total));
+    }
+
+    function _collect(uint32 assetId_, uint256 round_, int256 distanceBps_, bool trendUp_, uint256 from_,
+        uint256 to_) internal returns (Batch memory b)
+    {
+        uint256 size = to_ > from_ ? to_ - from_ : 0;
+        b.ids = new uint256[](size);
+        b.nets = new uint256[](size);
+        b.mults = new uint256[](size);
+        b.fees = new uint256[](size);
+        uint256[] storage list = _assetVaults[assetId_];
+        for (uint256 i = from_; i < to_; i++) {
+            (uint256 net, uint256 mult, uint256 fee) = _size(list[i], round_, distanceBps_, trendUp_);
+            if (net == 0) continue;
+            b.ids[b.n] = list[i];
+            b.nets[b.n] = net;
+            b.mults[b.n] = mult;
+            b.fees[b.n] = fee;
+            b.n++;
+            b.total += net;
+        }
+    }
+
+    /// Split the swap output pro rata; rounding dust goes to the last vault so balances sum exactly.
+    function _distribute(Batch memory b_, uint256 round_, uint256 out_) internal {
+        uint256 given;
+        for (uint256 k = 0; k < b_.n; k++) {
+            uint256 share = k + 1 == b_.n ? out_ - given : (out_ * b_.nets[k]) / b_.total;
+            given += share;
+            vaults[b_.ids[k]].asset += share;
+            emit Bought(b_.ids[k], round_, b_.nets[k] + b_.fees[k], share, b_.mults[k], b_.fees[k]);
+        }
+    }
+
+    /// @notice The multiplier (x100) a vault's dial gives for a distance from the 200-day average in basis points.
+    function multiplierX100(uint256 perPct_, uint256 maxMult_, uint256 overheat_, int256 distanceBps_)
+        public
+        pure
+        returns (uint256)
+    {
+        if (distanceBps_ < 0) {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint256 below = uint256(-distanceBps_);
+            uint256 m = 100 + (below * perPct_) / 100;
+            return m > maxMult_ ? maxMult_ : m;
+        }
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 above = uint256(distanceBps_);
+        uint256 threshold = overheat_ * 100;
+        if (above <= threshold) return 100;
+        uint256 drop = (above - threshold) / 100;
+        return drop >= 50 ? 50 : 100 - drop;
+    }
+
+    // ---------------------------------------------------------------- admin
+
+    function listAsset(address token_, address pool_, address oracle_, uint8 decimals_, bool usdcIsToken0_,
+        uint16 slippageBps_) external onlyAdmin returns (uint32 id)
+    {
+        require(slippageBps_ > 0 && slippageBps_ <= 300, "slippage");
+        id = ++assetCount;
+        assets[id] = Asset(token_, pool_, oracle_, decimals_, usdcIsToken0_, slippageBps_, true);
+        emit AssetListed(id, token_, pool_, oracle_);
+    }
+
+    function setAssetSlippage(uint32 assetId_, uint16 slippageBps_) external onlyAdmin {
+        require(slippageBps_ > 0 && slippageBps_ <= 300, "slippage");
+        assets[assetId_].slippageBps = slippageBps_;
+    }
+
+    function setFeeBps(uint16 bps_) external onlyAdmin {
+        require(bps_ <= MAX_FEE_BPS, "fee");
+        feeBps = bps_;
+    }
+
+    function setBatchSize(uint16 size_) external onlyAdmin {
+        require(size_ > 0 && size_ <= 100, "batch");
+        batchSize = size_;
+    }
+
+    function setRoles(address admin_, address guardian_) external onlyAdmin {
+        admin = admin_;
+        guardian = guardian_;
+    }
+
+    /// @notice The guardian (or admin) stops execution. Withdrawals keep working.
+    function setPaused(bool paused_) external {
+        if (msg.sender != guardian && msg.sender != admin) revert NotGuardian(msg.sender);
+        paused = paused_;
+    }
+
+    function sweepFees(address to_) external onlyAdmin {
+        uint256 f = feesAccrued;
+        feesAccrued = 0;
+        _send(usdc, to_, f);
+    }
+
+    function getVault(uint256 id_) external view returns (Vault memory) {
+        return vaults[id_];
+    }
+
+    function assetVaults(uint32 assetId_) external view returns (uint256[] memory) {
+        return _assetVaults[assetId_];
+    }
+
+    // ---------------------------------------------------------------- swap
+
+    function _swapUsdcForAsset(Asset memory a_, uint256 amount_) internal returns (uint256 out) {
+        (, int256 answer,, uint256 updatedAt,) = IAggregatorV2(a_.oracle).latestRoundData();
+        if (answer <= 0 || block.timestamp - updatedAt > MAX_ORACLE_AGE) revert StaleOracle(updatedAt);
+        // asset out at the oracle price: usdc(6) * 10^dec * 1e8 / (price(8) * 1e6)
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 expected = (amount_ * (10 ** a_.decimals) * 1e2) / uint256(answer);
+        uint256 minOut = (expected * (10000 - a_.slippageBps)) / 10000;
+        bool zeroForOne = a_.usdcIsToken0;    // USDC in
+        _swapPool = a_.pool;
+        (int256 d0, int256 d1) = IUniswapV3PoolV2(a_.pool).swap(
+            address(this),
+            zeroForOne,
+            // forge-lint: disable-next-line(unsafe-typecast)
+            int256(amount_),
+            zeroForOne ? MIN_SQRT_PLUS_ONE : MAX_SQRT_MINUS_ONE,
+            ""
+        );
+        _swapPool = address(0);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        out = uint256(-(zeroForOne ? d1 : d0));
+        if (out == 0 || out < minOut) revert TooLittleOut(out, minOut);
+    }
+
+    /// @notice Uniswap v3 swap callback: pay the USDC owed, only to the pool this batch is swapping on.
+    function uniswapV3SwapCallback(int256 amount0Delta_, int256 amount1Delta_, bytes calldata) external {
+        if (msg.sender != _swapPool || msg.sender == address(0)) revert NotPool(msg.sender);
+        int256 owed = amount0Delta_ > 0 ? amount0Delta_ : amount1Delta_;
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _send(usdc, msg.sender, uint256(owed));
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    function _size(uint256 id_, uint256 round_, int256 distanceBps_, bool trendUp_)
+        internal
+        returns (uint256 net, uint256 mult, uint256 fee)
+    {
+        Vault storage v = vaults[id_];
+        if (v.paused || block.timestamp < v.nextDue) return (0, 0, 0);
+        // Schedule the next period first: a missed period is not bought twice.
+        uint64 due = v.nextDue + v.interval;
+        v.nextDue = due > block.timestamp ? due : uint64(block.timestamp) + v.interval;
+        if (v.mode == GATED && !trendUp_) {
+            emit Held(id_, round_);
+            return (0, 0, 0);
+        }
+        mult = v.mode == GATED ? 100 : multiplierX100(v.perPct, v.maxMult, v.overheat, distanceBps_);
+        uint256 want = (uint256(v.amount) * mult) / 100;
+        if (v.monthlyCap > 0) {
+            if (block.timestamp >= v.windowStart + CAP_WINDOW) {
+                v.windowStart = uint64(block.timestamp);
+                v.spentInWindow = 0;
+            }
+            uint256 room = v.monthlyCap > v.spentInWindow ? v.monthlyCap - v.spentInWindow : 0;
+            if (want > room) want = room;
+        }
+        if (want > v.usdc) want = v.usdc;
+        if (want < MIN_BUY) return (0, 0, 0);
+        v.usdc -= want;
+        v.spentInWindow += uint128(want);
+        fee = (want * feeBps) / 10000;
+        feesAccrued += fee;
+        net = want - fee;
+    }
+
+    function _checkPlan(Plan calldata p_) internal pure {
+        if (p_.amount == 0 || p_.interval < MIN_INTERVAL) revert BadPlan();
+        if (p_.mode != ACCUMULATE && p_.mode != GATED) revert BadPlan();
+        if (p_.maxMult < 100 || p_.maxMult > 500 || p_.perPct > 50 || p_.overheat > 300) revert BadPlan();
+    }
+
+    function _setPlan(Vault storage v_, Plan calldata p_) internal {
+        v_.amount = p_.amount;
+        v_.interval = p_.interval;
+        v_.monthlyCap = p_.monthlyCap;
+        v_.mode = p_.mode;
+        v_.perPct = p_.perPct;
+        v_.maxMult = p_.maxMult;
+        v_.overheat = p_.overheat;
+    }
+
+    function _deposit(uint256 id_, uint256 amount_) internal {
+        if (!IERC20V2(usdc).transferFrom(msg.sender, address(this), amount_)) revert TransferFailed();
+        vaults[id_].usdc += amount_;
+        emit Deposited(id_, msg.sender, amount_);
+    }
+
+    function _send(address token_, address to_, uint256 amount_) internal {
+        if (!IERC20V2(token_).transfer(to_, amount_)) revert TransferFailed();
+    }
+}

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+import { Test } from "forge-std/Test.sol";
+import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
+import { VaultHub } from "../../src/v2/VaultHub.sol";
+
+interface IERC20F {
+    function balanceOf(address) external view returns (uint256);
+    function approve(address, uint256) external returns (bool);
+}
+
+/// VaultHub against a fork of Base mainnet: the real Uniswap v3 pools and Chainlink feeds.
+contract VaultHubForkTest is Test {
+    address constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf;
+    address constant WETH = 0x4200000000000000000000000000000000000006;
+    address constant BTC_POOL = 0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef;   // cbBTC/USDC 0.05%, USDC token0
+    address constant ETH_POOL = 0xd0b53D9277642d899DF5C87A3966A349A798F224;   // WETH/USDC 0.05%, WETH token0
+    address constant BTC_USD = 0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F;
+    address constant ETH_USD = 0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70;
+    address constant PROXY = address(0x9A0);
+    address constant RC = address(0x5C4E);
+
+    VaultHub hub;
+    uint32 btcId;
+    uint32 ethId;
+
+    function setUp() public {
+        vm.createSelectFork(vm.envOr("BASE_RPC", string("https://base-rpc.publicnode.com")));
+        hub = new VaultHub(IPayable(payable(PROXY)), RC, USDC);
+        btcId = hub.listAsset(CBBTC, BTC_POOL, BTC_USD, 8, true, 100);
+        ethId = hub.listAsset(WETH, ETH_POOL, ETH_USD, 18, false, 100);
+    }
+
+    function _open(uint32 asset_, uint128 amount_, uint256 dep_) internal returns (uint256 id) {
+        address u = makeAddr(string(abi.encode(asset_, hub.vaultCount())));
+        deal(USDC, u, dep_);
+        vm.startPrank(u);
+        IERC20F(USDC).approve(address(hub), dep_);
+        id = hub.createVault(asset_, VaultHub.Plan(amount_, 7 days, 0, 1, 5, 300, 30), dep_);
+        vm.stopPrank();
+    }
+
+    function _exec(uint32 asset_, uint256 round_, int256 dist_) internal returns (uint256 gasUsed) {
+        vm.prank(PROXY);
+        uint256 g = gasleft();
+        hub.execute{ gas: 3_000_000 }(RC, asset_, round_, dist_, true, 0);
+        gasUsed = g - gasleft();
+    }
+
+    function test_BtcBatchOnTheLivePool() public {
+        uint256 a = _open(btcId, 10e6, 100e6);
+        uint256 b = _open(btcId, 25e6, 100e6);
+        _exec(btcId, 1, -1906);
+        uint256 btc = IERC20F(CBBTC).balanceOf(address(hub));
+        assertGt(btc, 0, "no cbBTC bought");
+        assertEq(hub.getVault(a).asset + hub.getVault(b).asset, btc);
+        emit log_named_decimal_uint("cbBTC for 1.95x of $35 (after the 0.1% fee)", btc, 8);
+        emit log_named_decimal_uint("effective USD per BTC", ((68.25e6 - 68_250) * 1e8) / btc, 6);
+    }
+
+    function test_EthBatchOnTheLivePool() public {
+        uint256 a = _open(ethId, 50e6, 100e6);
+        _exec(ethId, 1, 0);
+        uint256 weth = IERC20F(WETH).balanceOf(address(hub));
+        assertGt(weth, 0, "no WETH bought");
+        assertEq(hub.getVault(a).asset, weth);
+        emit log_named_decimal_uint("WETH for $50 (after the 0.1% fee)", weth, 18);
+        emit log_named_decimal_uint("effective USD per ETH", ((50e6 - 50_000) * 1e18) / weth, 6);
+    }
+
+    function test_FullBatchGas() public {
+        uint256 n = hub.batchSize();
+        for (uint256 i = 0; i < n; i++) _open(btcId, 10e6, 50e6);
+        uint256 used = _exec(btcId, 1, -1906);
+        emit log_named_uint("vaults in the batch", n);
+        emit log_named_uint("gas for the batch and one pooled swap", used);
+        emit log_named_uint("gas per vault", used / n);
+        assertLt(used / n, 90_000, "per-vault cost regressed");
+        assertLt(used, 2_000_000, "a default batch must fit a 2M callback");
+        assertEq(IERC20F(USDC).balanceOf(address(hub)), n * 50e6 - n * 19.5e6 + hub.feesAccrued());
+    }
+}
