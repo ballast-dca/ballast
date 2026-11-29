@@ -261,7 +261,8 @@ contract VaultHub is AbstractCallback {
         onlyServiceProvider
         onlyBrain(assetId, rc)
     {
-        bytes32 key = keccak256(abi.encode(assetId, round, cursor));
+        // Keyed by brain too, so a replacement brain that restarts its rounds is never mistaken for a duplicate.
+        bytes32 key = keccak256(abi.encode(rc, assetId, round, cursor));
         if (batchDone[key]) { emit Skipped(assetId, round, cursor, DUPLICATE); return; }
         if (paused) { emit Skipped(assetId, round, cursor, PAUSED); return; }
         if (assets[assetId].breaker) { emit Skipped(assetId, round, cursor, BREAKER); return; }

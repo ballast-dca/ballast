@@ -15,9 +15,14 @@ Status: in development on the `v2` branch. Nothing here is deployed or audited.
 **Security first, with Reactive as the guard.** Reactive decides in about a second and our first mainnet
 loop crossed two chains in about 3 seconds. That speed is used for protection, not just convenience:
 
-- Per-asset circuit breakers. Each asset's brain watches its Chainlink feed (and, next, the pool price). On a
-  divergence it calls `tripBreaker` and that asset stops trading within seconds; only the guardian or admin
-  resets it. Other assets keep running.
+- Per-asset circuit breakers. Each asset's brain watches its Chainlink feed. If one update moves further than
+  `jumpBps` (default 15%) it calls `tripBreaker` and that asset stops trading within seconds; only the guardian
+  or admin resets it. Other assets keep running. The pool price is guarded at swap time on Base instead: every
+  swap carries a minimum out derived from Chainlink, so a pool pushed away from the oracle reverts the batch and
+  charges nothing. Watching the pool from Reactive would mean reacting to every Swap event on a busy pool, and
+  each reaction is billed.
+- Batch keys include the brain's address, so a replacement brain that restarts its round numbers is never
+  mistaken for a duplicate.
 - Funds only ever leave a vault to its payout address. Changing it takes 48 hours and can be cancelled, so a
   stolen key cannot drain a plan faster than its owner (or an alert on `PayoutRequested`) can react.
 - No admin path to vault funds. The admin lists assets, sets a capped fee and batch size, and pauses; no
@@ -97,9 +102,30 @@ hub's own events. Each `(asset, round, cursor)` runs at most once.
 
 ### Discovery
 
-The brain also subscribes to `VaultCreated`. A new vault gets its first buy at once (the
-brain requests an execution for that asset) instead of waiting for the next cron tick. That is
-the "Reactive finds it from the event" step.
+The brain also subscribes to `VaultCreated`. A new vault gets its first buy at once instead of
+waiting for the next cron tick: the brain counts its asset's vaults, so it knows the new vault's
+position and requests one batch starting there. That is the "Reactive finds it from the event" step.
+Fast rounds are rate limited (`fastGap`, default 60 s); a vault created inside the gap is covered
+by the batch already on its way or by the next tick.
+
+### BallastBrainV2 (Reactive)
+
+`src/v2/BallastBrainV2.sol`, one per asset. Subscriptions:
+
+- Chainlink `AnswerUpdated` for the asset's feed on Base: daily closes, EMA20/50/200, distance and trend.
+- Cron10000: start a scheduled round (`roundGap` sets a minimum spacing; 0 means every tick).
+- VaultHub `VaultCreated` filtered by asset in topic3; `BatchDone`, `Skipped` and `BreakerReset`
+  filtered by asset in topic1. The brain checks the asset topic again before acting.
+
+A scheduled round snapshots the distance and trend once, so every batch of the round uses the same
+market state. `BatchDone(more)` continues it; `Skipped` (paused, breaker, failed swap) ends it and
+the next tick retries with every vault still due. If the hub never answers (a lost or unpaid
+callback), the round is abandoned after `stallAfter` (default 6 h) and a fresh one starts.
+
+The brain never holds funds or sizes a buy; each vault's dial, cap and cadence are applied on Base.
+
+Known cost: a scheduled round walks every vault of the asset, due or not. That is cheap at hundreds
+of vaults; at larger scale the hub should keep a due-time index so rounds touch only due vaults.
 
 ### Fees and REACT
 
@@ -129,7 +155,9 @@ Withdrawals work even while execution is paused.
 
 1. VaultHub with mock pool and oracle tests, fuzzed invariants. (done)
 2. Fork tests against the real cbBTC/USDC and WETH/USDC pools and Chainlink feeds on Base. (done)
-3. BallastBrainV2 on Reactive (plan with Reactive MCP, `check_rc_source`), testnet end to end.
+3. BallastBrainV2 on Reactive. (written; 12 loop tests run brain, callback proxy and hub together,
+   relaying callbacks and hub events the way the network does). Next: `check_rc_source` with the
+   Reactive MCP, confirm the Base callback gas limit, then testnet end to end.
 4. Dashboard v2: create a vault, plan builder with a backtest preview.
 5. Fee module, then audit.
 

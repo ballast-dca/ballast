@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+import { Test, Vm } from "forge-std/Test.sol";
+import { IReactive } from "@reactive/src/interfaces/IReactive.sol";
+import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
+import { ISystemContract } from "@reactive/src/interfaces/ISystemContract.sol";
+import { VaultHub } from "../../src/v2/VaultHub.sol";
+import { BallastBrainV2 } from "../../src/v2/BallastBrainV2.sol";
+import { MockToken, MockOracle, MockPool } from "./VaultHub.t.sol";
+
+/// Stands in for the Reactive system contract: records subscriptions and queues callback requests.
+contract QueueSystem {
+    struct Sub {
+        uint256 chainId;
+        address emitter;
+        uint256 topic0;
+        uint256 topic1;
+        uint256 topic2;
+        uint256 topic3;
+    }
+
+    Sub[] public subs;
+    ISystemContract.CallbackConfiguration_V_1_0[] internal _queue;
+    uint256 public head;
+
+    function subscribe(uint256 c_, address e_, uint256 t0_, uint256 t1_, uint256 t2_, uint256 t3_) external {
+        subs.push(Sub(c_, e_, t0_, t1_, t2_, t3_));
+    }
+
+    function unsubscribe(uint256, address, uint256, uint256, uint256, uint256) external { }
+
+    function requestCallbackV_1_0(ISystemContract.CallbackConfiguration_V_1_0 memory config_) external {
+        _queue.push(config_);
+    }
+
+    function pending() external view returns (uint256) {
+        return _queue.length - head;
+    }
+
+    function pop() external returns (ISystemContract.CallbackConfiguration_V_1_0 memory c) {
+        c = _queue[head++];
+    }
+
+    function subCount() external view returns (uint256) {
+        return subs.length;
+    }
+
+    function debt(address) external pure returns (uint256) {
+        return 0;
+    }
+}
+
+/// The full Reactive loop, on one chain: brain -> callback proxy -> VaultHub -> hub events -> brain.
+contract LoopTest is Test {
+    address constant SYSTEM = 0x8888888888888888888888888888888888888888;
+    address constant CRON = 0x0000000000000000000000000000000000fffFfF;
+    uint256 constant CRON10000 = 0xd214e1d84db704ed42d37f538ea9bf71e44ba28bc1cc088b2f5deca654677a56;
+    uint256 constant ANSWER = 0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f;
+    uint256 constant IGNORE = 0xa65f96fc951c35ead38878e0f0b7a3c744a6f5ccc1476b313353ce31712313ad;
+    address constant PROXY = address(0x9A0);
+    uint256 constant BASE = 8453;
+    uint256 constant DAY = 86400;
+    uint256 constant BTC = 60_000e8;
+
+    QueueSystem system;
+    MockToken usdc;
+    MockToken cbbtc;
+    MockToken weth;
+    MockOracle oracle;
+    MockOracle ethOracle;
+    MockPool pool;
+    MockPool ethPool;
+    VaultHub hub;
+    BallastBrainV2 brain;
+    uint32 btcId;
+    uint32 ethId;
+
+    function setUp() public {
+        vm.warp(20_800 * DAY + 100);
+        vm.etch(SYSTEM, address(new QueueSystem()).code);
+        system = QueueSystem(SYSTEM);
+        usdc = new MockToken(6);
+        cbbtc = new MockToken(8);
+        weth = new MockToken(18);
+        oracle = new MockOracle();
+        ethOracle = new MockOracle();
+        oracle.set(int256(BTC), block.timestamp);
+        ethOracle.set(int256(1_650e8), block.timestamp);
+        pool = new MockPool(usdc, cbbtc, true, BTC);
+        ethPool = new MockPool(weth, usdc, false, 1_650e8);
+        hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+
+        brain = new BallastBrainV2(BASE, address(oracle));
+        btcId = hub.listAsset(address(cbbtc), address(pool), address(oracle), address(brain), 8, true, 100);
+        ethId = hub.listAsset(address(weth), address(ethPool), address(ethOracle), address(0xE7E), 18, false, 100);
+        brain.wire(address(hub), btcId, 0);
+        // Late Nov 2026 shape: close 20% under the 200-day average, EMA20 under EMA50 (downtrend).
+        brain.seed(block.timestamp / DAY, BTC, 61_000e8, 66_000e8, 75_000e8);
+    }
+
+    // ---------------------------------------------------------------- the relay
+
+    /// Deliver queued callbacks through the proxy (injecting the brain's address, as Reactive does) and
+    /// feed the hub's events back to the brain, until the loop goes quiet.
+    function _pump() internal returns (uint256 delivered) {
+        while (system.pending() > 0) {
+            _deliver(system.pop());
+            delivered++;
+        }
+    }
+
+    function _deliver(ISystemContract.CallbackConfiguration_V_1_0 memory c_) internal {
+        assertEq(c_.chainId, BASE);
+        assertEq(c_.recipient, address(hub));
+        bytes memory p = c_.payload;
+        address rc = address(brain);
+        assembly {
+            mstore(add(p, 36), rc)     // first argument after the selector
+        }
+        vm.recordLogs();
+        vm.prank(PROXY);
+        (bool ok,) = address(hub).call{ gas: c_.gasLimit }(p);
+        assertTrue(ok, "callback reverted");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(hub)) _react(logs[i]);
+        }
+    }
+
+    /// Delivers a hub log only if one of the brain's subscriptions matches it, like the network does.
+    function _react(Vm.Log memory l_) internal {
+        uint256[4] memory t;
+        for (uint256 j = 0; j < l_.topics.length; j++) t[j] = uint256(l_.topics[j]);
+        bool matched;
+        for (uint256 s = 0; s < system.subCount(); s++) {
+            (uint256 c, address e, uint256 t0, uint256 t1, uint256 t2, uint256 t3) = system.subs(s);
+            if (c != BASE || e != l_.emitter || t0 != t[0]) continue;
+            if ((t1 == IGNORE || t1 == t[1]) && (t2 == IGNORE || t2 == t[2]) && (t3 == IGNORE || t3 == t[3])) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return;
+        IReactive.LogRecord memory r;
+        r.chainId = BASE;
+        r.contractAddress = l_.emitter;
+        r.topic0 = t[0];
+        r.topic1 = t[1];
+        r.topic2 = t[2];
+        r.topic3 = t[3];
+        r.data = l_.data;
+        vm.prank(SYSTEM);
+        brain.react(r);
+    }
+
+    function _log(uint256 chainId_, address from_, uint256 topic0_, uint256 topic1_, bytes memory data_) internal {
+        IReactive.LogRecord memory r;
+        r.chainId = chainId_;
+        r.contractAddress = from_;
+        r.topic0 = topic0_;
+        r.topic1 = topic1_;
+        r.data = data_;
+        vm.prank(SYSTEM);
+        brain.react(r);
+    }
+
+    function _cron() internal {
+        oracle.set(int256(BTC), block.timestamp);     // the feed stays fresh between ticks
+        _log(block.chainid, CRON, CRON10000, 0, abi.encode(block.number));
+    }
+
+    function _price(uint256 p_) internal {
+        _log(BASE, address(oracle), ANSWER, p_, abi.encode(block.timestamp));
+    }
+
+    /// Opens a vault as a user would; the VaultCreated log reaches the brain like any other hub event.
+    function _open(uint32 asset_, uint128 amount_) internal returns (uint256 id) {
+        address u = makeAddr(string(abi.encode(asset_, hub.vaultCount())));
+        usdc.mint(u, 100e6);
+        vm.startPrank(u);
+        usdc.approve(address(hub), 100e6);
+        vm.recordLogs();
+        id = hub.createVault(asset_, VaultHub.Plan(amount_, 7 days, 0, 1, 5, 300, 30), 100e6, address(0));
+        vm.stopPrank();
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(hub)) _react(logs[i]);
+        }
+    }
+
+    function _openQuiet(uint256 n_) internal {
+        uint256 gap = brain.fastGap();
+        brain.setTiming(0, 6 hours, type(uint64).max);     // no fast rounds while filling
+        for (uint256 i = 0; i < n_; i++) _open(btcId, 10e6);
+        while (system.pending() > 0) system.pop();          // drop anything queued while filling
+        brain.setTiming(0, 6 hours, gap);
+    }
+
+    // ---------------------------------------------------------------- tests
+
+    function test_SubscribesToItsAssetOnly() public view {
+        // feed + cron at construction, then four hub streams filtered by asset id.
+        assertEq(system.subCount(), 6);
+        (,,, uint256 t1,, uint256 t3) = system.subs(2);
+        assertEq(t3, btcId, "VaultCreated filtered by asset in topic3");
+        assertEq(t1, IGNORE);
+        (,,, t1,,) = system.subs(3);
+        assertEq(t1, btcId, "BatchDone filtered by asset in topic1");
+    }
+
+    function test_CronRoundWalksEveryBatchThroughEvents() public {
+        _openQuiet(100);                                    // batch size 40: three batches
+        _cron();
+        assertEq(_pump(), 3, "one callback per batch, continued by BatchDone");
+        assertFalse(brain.inProgress());
+        for (uint256 id = 1; id <= 100; id++) {
+            // -20% from the average, perPct 5: 2x the 10 USDC base.
+            assertEq(hub.getVault(id).usdc, 80e6, "every vault bought once, at 2x");
+            assertGt(hub.getVault(id).asset, 0);
+        }
+        // Nothing is due again until next week: the next tick walks the list and buys nothing.
+        vm.warp(block.timestamp + 3 hours);
+        _cron();
+        _pump();
+        assertEq(hub.getVault(1).usdc, 80e6);
+    }
+
+    function test_NewVaultIsServedFromTheEvent() public {
+        _openQuiet(50);
+        _cron();
+        _pump();
+        vm.warp(block.timestamp + 1 hours);
+        uint256 id = _open(btcId, 20e6);
+        assertEq(system.pending(), 1, "one fast callback from VaultCreated");
+        _pump();
+        assertEq(hub.getVault(id).usdc, 60e6, "first buy without waiting for a tick");
+        assertEq(hub.getVault(1).usdc, 80e6, "older vaults untouched");
+    }
+
+    function test_FastLaneIsRateLimited() public {
+        _open(btcId, 10e6);
+        _open(btcId, 10e6);
+        assertEq(system.pending(), 1, "a second vault within fastGap waits for the batch or the tick");
+        _pump();
+        assertEq(hub.getVault(1).usdc, 80e6);
+        assertEq(hub.getVault(2).usdc, 80e6, "the first fast batch covered both");
+    }
+
+    function test_OtherAssetsEventsAreIgnored() public {
+        _open(ethId, 10e6);
+        assertEq(system.pending(), 0);
+        assertEq(brain.knownVaults(), 0);
+    }
+
+    function test_FailedSwapEndsTheRoundAndTheNextTickRetries() public {
+        _openQuiet(3);
+        pool.set(BTC, 0, true);
+        _cron();
+        _pump();
+        assertFalse(brain.inProgress(), "Skipped ends the round");
+        assertEq(hub.getVault(1).usdc, 100e6, "nothing charged");
+        pool.set(BTC, 0, false);
+        vm.warp(block.timestamp + 2 hours);
+        _cron();
+        _pump();
+        assertEq(hub.getVault(1).usdc, 80e6, "retried on the next tick");
+    }
+
+    function test_OracleJumpTripsTheBreakerInOneCallback() public {
+        _openQuiet(2);
+        _price(BTC);
+        _price((BTC * 80) / 100);                          // -20% in one update
+        assertTrue(brain.breakerRequested());
+        assertEq(_pump(), 1);
+        (,,,,, bool breaker,,,) = hub.assets(btcId);
+        assertTrue(breaker, "asset stopped");
+        _price((BTC * 60) / 100);                          // no repeat trips while it stands
+        assertEq(system.pending(), 0);
+
+        _cron();
+        _pump();
+        assertEq(hub.getVault(1).usdc, 100e6, "no buys while the breaker stands");
+        assertFalse(brain.inProgress());
+
+        vm.recordLogs();
+        hub.resetBreaker(btcId);                            // a human decision
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) _react(logs[i]);
+        assertFalse(brain.breakerRequested(), "brain re-arms on BreakerReset");
+    }
+
+    function test_LostCallbackIsAbandonedAfterStall() public {
+        _openQuiet(1);
+        _cron();
+        system.pop();                                       // the callback never arrives
+        assertTrue(brain.inProgress());
+        vm.warp(block.timestamp + 2 hours);
+        _cron();
+        assertEq(system.pending(), 0, "still waiting inside stallAfter");
+        vm.warp(block.timestamp + 5 hours);
+        _cron();
+        assertEq(system.pending(), 1, "a fresh round after the stall");
+        _pump();
+        assertEq(hub.getVault(1).usdc, 80e6);
+    }
+
+    function test_DailyCloseMovesTheDial() public {
+        brain.setJumpBps(0);
+        assertEq(brain.distanceBps(), -2000);
+        // A new day's first update closes yesterday at the last price seen.
+        _price(75_000e8);
+        vm.warp(block.timestamp + DAY);
+        _price(76_000e8);
+        assertEq(brain.prevClose(), 75_000e8);
+        assertEq(brain.ema200(), 75_000e8);
+        assertEq(brain.distanceBps(), 0, "back at the average: the next round buys 1x");
+        assertEq(brain.ema20(), 61_000e8 + (uint256(14_000e8) * 2) / 21);
+        assertFalse(brain.up(), "close equal to the average is not an uptrend");
+    }
+
+    function test_ReplacementBrainIsNotADuplicate() public {
+        _openQuiet(1);
+        _cron();
+        _pump();
+        BallastBrainV2 next = new BallastBrainV2(BASE, address(oracle));
+        next.wire(address(hub), btcId, 1);
+        next.seed(block.timestamp / DAY, BTC, 61_000e8, 66_000e8, 75_000e8);
+        hub.setAssetBrain(btcId, address(next));
+        brain = next;
+        vm.warp(block.timestamp + 7 days);
+        _cron();
+        _pump();
+        assertEq(hub.getVault(1).usdc, 60e6, "round 1 of the new brain ran");
+    }
+
+    function test_OnlyTheSystemCanReact() public {
+        IReactive.LogRecord memory r;
+        vm.expectRevert();
+        brain.react(r);
+    }
+
+    function test_OnlyOwnerConfigures() public {
+        vm.startPrank(address(0xBAD));
+        vm.expectRevert(abi.encodeWithSelector(BallastBrainV2.NotOwner.selector, address(0xBAD)));
+        brain.setJumpBps(0);
+        vm.expectRevert(abi.encodeWithSelector(BallastBrainV2.NotOwner.selector, address(0xBAD)));
+        brain.seed(0, 1, 1, 1, 1);
+        vm.stopPrank();
+        vm.expectRevert(BallastBrainV2.AlreadyWired.selector);
+        brain.wire(address(hub), ethId, 0);
+    }
+}
