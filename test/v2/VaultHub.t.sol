@@ -107,7 +107,8 @@ contract MockPool {
 
 contract VaultHubTest is Test {
     address constant PROXY = address(0x9A0);
-    address constant RC = address(0x5C4E);
+    address constant BTC_BRAIN = address(0xB7C);
+    address constant ETH_BRAIN = address(0xE7E);
     uint256 constant BTC = 60_000e8;
     uint256 constant ETH = 1_650e8;
 
@@ -135,9 +136,9 @@ contract VaultHubTest is Test {
         ethOracle.set(int256(ETH), block.timestamp);
         btcPool = new MockPool(usdc, cbbtc, true, BTC);     // USDC is token0, like cbBTC/USDC on Base
         ethPool = new MockPool(weth, usdc, false, ETH);     // WETH is token0, like WETH/USDC on Base
-        hub = new VaultHub(IPayable(payable(PROXY)), RC, address(usdc));
-        btcId = hub.listAsset(address(cbbtc), address(btcPool), address(btcOracle), 8, true, 100);
-        ethId = hub.listAsset(address(weth), address(ethPool), address(ethOracle), 18, false, 100);
+        hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+        btcId = hub.listAsset(address(cbbtc), address(btcPool), address(btcOracle), BTC_BRAIN, 8, true, 100);
+        ethId = hub.listAsset(address(weth), address(ethPool), address(ethOracle), ETH_BRAIN, 18, false, 100);
         for (uint256 i = 0; i < 2; i++) {
             address u = i == 0 ? alice : bob;
             usdc.mint(u, 1_000_000e6);
@@ -153,12 +154,12 @@ contract VaultHubTest is Test {
 
     function _open(address who_, uint32 asset_, uint128 amount_, uint256 dep_) internal returns (uint256) {
         vm.prank(who_);
-        return hub.createVault(asset_, _plan(amount_, 1), dep_);
+        return hub.createVault(asset_, _plan(amount_, 1), dep_, address(0));
     }
 
     function _exec(uint32 asset_, uint256 round_, int256 dist_, bool trend_, uint256 cursor_) internal {
         vm.prank(PROXY);
-        hub.execute(RC, asset_, round_, dist_, trend_, cursor_);
+        hub.execute(asset_ == btcId ? BTC_BRAIN : ETH_BRAIN, asset_, round_, dist_, trend_, cursor_);
     }
 
     function _usdcIn(uint256 id_) internal view returns (uint256) {
@@ -231,7 +232,7 @@ contract VaultHubTest is Test {
 
     function test_GatedModeHoldsInDowntrend() public {
         vm.prank(alice);
-        uint256 a = hub.createVault(btcId, _plan(10e6, 2), 100e6);
+        uint256 a = hub.createVault(btcId, _plan(10e6, 2), 100e6, address(0));
         _exec(btcId, 1, -3000, false, 0);
         assertEq(_usdcIn(a), 100e6, "no buy while the trend is down");
         assertEq(hub.getVault(a).nextDue, block.timestamp + 7 days, "the period is used up");
@@ -245,7 +246,7 @@ contract VaultHubTest is Test {
         VaultHub.Plan memory p = _plan(10e6, 1);
         p.monthlyCap = 25e6;
         vm.prank(alice);
-        uint256 a = hub.createVault(btcId, p, 200e6);
+        uint256 a = hub.createVault(btcId, p, 200e6, address(0));
         _exec(btcId, 1, -4000, true, 0);             // wants 30, cap allows 25
         assertEq(_usdcIn(a), 175e6);
         vm.warp(block.timestamp + 7 days);
@@ -311,7 +312,7 @@ contract VaultHubTest is Test {
         _exec(btcId, 1, 0, true, 0);
         assertEq(_usdcIn(a), 100e6);
         vm.prank(alice);
-        hub.withdraw(a, 100e6, 0, alice);
+        hub.withdraw(a, 100e6, 0);
         assertEq(usdc.balanceOf(alice), 1_000_000e6);
     }
 
@@ -337,12 +338,82 @@ contract VaultHubTest is Test {
 
     // ---------------------------------------------------------------- access
 
-    function test_OnlyProxyAndBrainExecute() public {
+    function test_OnlyProxyAndTheAssetsOwnBrainExecute() public {
         vm.expectRevert();
-        hub.execute(RC, btcId, 1, 0, true, 0);
+        hub.execute(BTC_BRAIN, btcId, 1, 0, true, 0);              // not through the proxy
+        vm.prank(PROXY);
+        vm.expectRevert(abi.encodeWithSelector(VaultHub.NotBrain.selector, btcId, address(0xBAD)));
+        hub.execute(address(0xBAD), btcId, 1, 0, true, 0);
+        vm.prank(PROXY);
+        vm.expectRevert(abi.encodeWithSelector(VaultHub.NotBrain.selector, btcId, ETH_BRAIN));
+        hub.execute(ETH_BRAIN, btcId, 1, 0, true, 0);               // a brain is confined to its asset
+    }
+
+    // ---------------------------------------------------------------- security
+
+    function test_BreakerStopsTheAssetUntilAHumanResets() public {
+        uint256 a = _open(alice, btcId, 10e6, 100e6);
+        uint256 e = _open(bob, ethId, 10e6, 100e6);
+        vm.prank(PROXY);
+        hub.tripBreaker(BTC_BRAIN, btcId, 1, -250);                 // e.g. pool 2.5% off Chainlink
+        _exec(btcId, 1, 0, true, 0);
+        _exec(ethId, 1, 0, true, 0);
+        assertEq(_usdcIn(a), 100e6, "tripped asset does not trade");
+        assertEq(_usdcIn(e), 90e6, "other assets keep running");
+        vm.prank(bob);
+        vm.expectRevert();
+        hub.resetBreaker(btcId);
+        hub.resetBreaker(btcId);                                    // guardian
+        _exec(btcId, 2, 0, true, 0);
+        assertEq(_usdcIn(a), 90e6);
+    }
+
+    function test_OnlyTheAssetsBrainTripsTheBreaker() public {
         vm.prank(PROXY);
         vm.expectRevert();
-        hub.execute(address(0xBAD), btcId, 1, 0, true, 0);
+        hub.tripBreaker(ETH_BRAIN, btcId, 1, 0);
+        vm.expectRevert();
+        hub.tripBreaker(BTC_BRAIN, btcId, 1, 0);                    // not through the proxy
+    }
+
+    function test_WithdrawalsOnlyGoToThePayoutAddress() public {
+        address cold = makeAddr("cold");
+        vm.prank(alice);
+        uint256 a = hub.createVault(btcId, _plan(10e6, 1), 100e6, cold);
+        vm.prank(alice);
+        hub.withdraw(a, 40e6, 0);
+        assertEq(usdc.balanceOf(cold), 40e6);
+    }
+
+    function test_PayoutChangeIsTimelockedAndCancellable() public {
+        uint256 a = _open(alice, btcId, 10e6, 100e6);
+        address thief = makeAddr("thief");
+        vm.startPrank(alice);
+        hub.requestPayout(a, thief);
+        vm.expectRevert();
+        hub.applyPayout(a);                                         // 48 hours not passed
+        hub.cancelPayout(a);
+        vm.warp(block.timestamp + 3 days);
+        vm.expectRevert();
+        hub.applyPayout(a);                                         // nothing pending
+        address next = makeAddr("next");
+        hub.requestPayout(a, next);
+        vm.warp(block.timestamp + 48 hours);
+        hub.applyPayout(a);
+        hub.withdraw(a, 100e6, 0);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(next), 100e6);
+        assertEq(usdc.balanceOf(thief), 0);
+        vm.prank(bob);
+        vm.expectRevert();
+        hub.requestPayout(a, bob);
+    }
+
+    function test_NoAdminPathToVaultFunds() public {
+        _open(alice, btcId, 10e6, 100e6);
+        hub.setFeeBps(50);
+        hub.sweepFees(address(this));                               // only accrued fees, none yet
+        assertEq(usdc.balanceOf(address(hub)), 100e6);
     }
 
     function test_OnlySelfRunsBatchAndOnlySwapPoolCallsBack() public {
@@ -357,7 +428,7 @@ contract VaultHubTest is Test {
         uint256 a = _open(alice, btcId, 10e6, 100e6);
         vm.startPrank(bob);
         vm.expectRevert();
-        hub.withdraw(a, 1, 0, bob);
+        hub.withdraw(a, 1, 0);
         vm.expectRevert();
         hub.updatePlan(a, _plan(1e6, 1));
         hub.deposit(a, 5e6);                         // anyone may add (gift plans)
@@ -386,14 +457,14 @@ contract VaultHubTest is Test {
         p.interval = 1 hours;
         vm.prank(alice);
         vm.expectRevert(VaultHub.BadPlan.selector);
-        hub.createVault(btcId, p, 0);
+        hub.createVault(btcId, p, 0, address(0));
         p = _plan(10e6, 3);
         vm.prank(alice);
         vm.expectRevert(VaultHub.BadPlan.selector);
-        hub.createVault(btcId, p, 0);
+        hub.createVault(btcId, p, 0, address(0));
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(VaultHub.BadAsset.selector, uint32(9)));
-        hub.createVault(9, _plan(10e6, 1), 0);
+        hub.createVault(9, _plan(10e6, 1), 0, address(0));
     }
 
     // ---------------------------------------------------------------- invariant

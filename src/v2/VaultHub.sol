@@ -3,8 +3,11 @@ pragma solidity ^0.8.29;
 
 // Ballast v2 callback contract: deploy on Base (8453).
 // Every plan is a vault account in this hub with its own USDC and asset balances (no shares).
-// An asset's brain on Reactive calls execute(); the hub buys for every due vault of that asset
-// in one pooled Uniswap v3 swap, guarded by the Chainlink price, and splits the output pro rata.
+// Each listed asset has its own brain on Reactive. A brain's callback executes a batch: every due
+// vault of that asset is sized by its own dial, bought in one pooled Uniswap v3 swap guarded by the
+// Chainlink price, and credited pro rata. The same brain can trip a per-asset circuit breaker in
+// seconds; only a human resets it. Funds only ever leave to a vault's payout address, which takes
+// 48 hours to change. No admin function moves vault funds.
 // Design: docs/V2_DESIGN.md.
 
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
@@ -28,21 +31,30 @@ interface IAggregatorV2 {
 contract VaultHub is AbstractCallback {
     error NotAdmin(address caller_);
     error NotGuardian(address caller_);
+    error NotBrain(uint32 assetId_, address rc_);
     error NotVaultOwner(uint256 vaultId_, address caller_);
     error NotSelf(address caller_);
     error NotPool(address caller_);
     error BadAsset(uint32 assetId_);
     error BadPlan();
+    error BadAmount();
     error TooLittleOut(uint256 out_, uint256 minOut_);
     error StaleOracle(uint256 updatedAt_);
     error Insufficient(uint256 have_, uint256 want_);
+    error Timelocked(uint256 readyAt_);
 
-    event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_);
+    event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_, address brain_);
+    event AssetBrainSet(uint32 indexed assetId_, address brain_);
+    event BreakerTripped(uint32 indexed assetId_, uint8 reason_, int256 detail_);
+    event BreakerReset(uint32 indexed assetId_);
     event VaultCreated(uint256 indexed vaultId_, address indexed owner_, uint32 indexed assetId_, uint256 amount_,
         uint64 interval_, uint8 mode_);
     event PlanUpdated(uint256 indexed vaultId_);
     event Deposited(uint256 indexed vaultId_, address indexed from_, uint256 usdc_);
     event Withdrawn(uint256 indexed vaultId_, address indexed to_, uint256 usdc_, uint256 asset_);
+    event PayoutRequested(uint256 indexed vaultId_, address indexed payout_, uint256 readyAt_);
+    event PayoutChanged(uint256 indexed vaultId_, address indexed payout_);
+    event PayoutCancelled(uint256 indexed vaultId_);
     event Bought(uint256 indexed vaultId_, uint256 indexed round_, uint256 usdcIn_, uint256 assetOut_,
         uint256 multX100_, uint256 fee_);
     event Held(uint256 indexed vaultId_, uint256 indexed round_);    // Gated mode, downtrend: period skipped
@@ -55,41 +67,49 @@ contract VaultHub is AbstractCallback {
     uint8 public constant DUPLICATE = 1;
     uint8 public constant PAUSED = 2;
     uint8 public constant BATCH_FAILED = 3;
+    uint8 public constant BREAKER = 4;
 
     uint256 public constant MAX_FEE_BPS = 50;
     uint256 public constant MAX_ORACLE_AGE = 2 hours;
     uint256 public constant MIN_BUY = 1e5;            // 0.10 USDC: smaller buys are not worth a swap
     uint256 public constant CAP_WINDOW = 30 days;
     uint64 public constant MIN_INTERVAL = 2 hours;    // about one Cron10000 tick
+    uint64 public constant PAYOUT_DELAY = 48 hours;
     uint160 private constant MIN_SQRT_PLUS_ONE = 4295128740;
     uint160 private constant MAX_SQRT_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
 
     struct Asset {
-        address token;
-        address pool;
-        address oracle;            // Chainlink <asset>/USD, 8 decimals
-        uint8 decimals;            // asset token decimals
+        address token;             // slot 0
+        uint8 decimals;
         bool usdcIsToken0;
         uint16 slippageBps;
         bool listed;
+        bool breaker;              // tripped: no execution until a human resets it
+        address pool;              // slot 1
+        address oracle;            // slot 2, Chainlink <asset>/USD, 8 decimals
+        address brain;             // slot 3, the reactive contract allowed to call back for this asset
     }
 
+    // Packed so a buy writes three slots: schedule, cap window, balances.
     struct Vault {
-        address owner;
+        address owner;             // slot 0
         uint32 assetId;
         uint8 mode;
         bool paused;
         uint16 perPct;             // multiplier (x100) added per 1% below the average
         uint16 maxMult;            // x100, ceiling
         uint16 overheat;           // percent above the average where buys shrink
-        uint64 interval;
+        uint64 interval;           // slot 1
         uint64 nextDue;
         uint64 windowStart;
-        uint128 amount;            // USDC (6 decimals) per period, before the dial
-        uint128 monthlyCap;        // USDC per 30 days, 0 = none
-        uint128 spentInWindow;
-        uint256 usdc;
-        uint256 asset;
+        uint128 amount;            // slot 2, USDC (6 decimals) per period, before the dial
+        uint128 monthlyCap;        //         USDC per 30 days, 0 = none
+        uint128 spentInWindow;     // slot 3
+        uint64 payoutReadyAt;      //         pending payout change: usable from this time
+        uint128 usdc;              // slot 4
+        uint128 asset;
+        address payout;            // slot 5, where withdrawals go
+        address pendingPayout;     // slot 6
     }
 
     struct Plan {
@@ -102,12 +122,21 @@ contract VaultHub is AbstractCallback {
         uint16 overheat;
     }
 
+    struct Batch {
+        uint256[] ids;
+        uint256[] nets;
+        uint256[] mults;
+        uint256[] fees;
+        uint256 n;
+        uint256 total;
+    }
+
     address public immutable usdc;
     address public admin;
     address public guardian;
     bool public paused;
     uint16 public feeBps = 10;
-    uint16 public batchSize = 20;             // about 75k gas per vault on the live pools: ~1.6M per batch
+    uint16 public batchSize = 40;             // measured on the live pools: ~35k gas per vault, 1.4M per batch
     uint256 public feesAccrued;
 
     uint32 public assetCount;
@@ -116,13 +145,13 @@ contract VaultHub is AbstractCallback {
     uint256 public vaultCount;
     mapping(uint256 => Vault) internal vaults;
     mapping(bytes32 => bool) public batchDone;
-    address private _swapPool;                 // set only while runBatch is swapping
+    address private _swapPool;                // set only while runBatch is swapping
 
     // `payable` so the hub can be funded for callback payments at deployment.
-    // callbackProxy_: Reactive's callback proxy on Base. callbackSender_: the brain allowed to call execute().
-    constructor(IPayable callbackProxy_, address callbackSender_, address usdc_)
+    // Callbacks are authorized per asset (assets[id].brain), so the library's single sender is unused.
+    constructor(IPayable callbackProxy_, address usdc_)
         payable
-        AbstractCallback(callbackProxy_, callbackSender_)
+        AbstractCallback(callbackProxy_, address(0))
     {
         usdc = usdc_;
         admin = msg.sender;
@@ -139,15 +168,27 @@ contract VaultHub is AbstractCallback {
         _;
     }
 
+    /// The callback proxy must deliver it (onlyServiceProvider) and the network-injected `rc` must be this
+    /// asset's brain: one brain per asset, each confined to its own asset.
+    modifier onlyBrain(uint32 assetId_, address rc_) {
+        if (rc_ == address(0) || rc_ != assets[assetId_].brain) revert NotBrain(assetId_, rc_);
+        _;
+    }
+
     // ---------------------------------------------------------------- users
 
-    function createVault(uint32 assetId_, Plan calldata plan_, uint256 deposit_) external returns (uint256 id) {
+    /// @param payout_ where withdrawals go; zero means the owner. Set freely here, timelocked afterwards.
+    function createVault(uint32 assetId_, Plan calldata plan_, uint256 deposit_, address payout_)
+        external
+        returns (uint256 id)
+    {
         if (!assets[assetId_].listed) revert BadAsset(assetId_);
         _checkPlan(plan_);
         id = ++vaultCount;
         Vault storage v = vaults[id];
         v.owner = msg.sender;
         v.assetId = assetId_;
+        v.payout = payout_ == address(0) ? msg.sender : payout_;
         _setPlan(v, plan_);
         v.nextDue = uint64(block.timestamp);          // first buy at the next execution
         v.windowStart = uint64(block.timestamp);
@@ -163,15 +204,42 @@ contract VaultHub is AbstractCallback {
     }
 
     /// @notice The owner takes out USDC and the bought asset at any time, even while execution is paused.
-    function withdraw(uint256 id_, uint256 usdc_, uint256 asset_, address to_) external onlyVaultOwner(id_) {
+    /// Funds only go to the vault's payout address.
+    function withdraw(uint256 id_, uint256 usdc_, uint256 asset_) external onlyVaultOwner(id_) {
         Vault storage v = vaults[id_];
         if (usdc_ > v.usdc) revert Insufficient(v.usdc, usdc_);
         if (asset_ > v.asset) revert Insufficient(v.asset, asset_);
-        v.usdc -= usdc_;
-        v.asset -= asset_;
-        if (usdc_ > 0) _send(usdc, to_, usdc_);
-        if (asset_ > 0) _send(assets[v.assetId].token, to_, asset_);
-        emit Withdrawn(id_, to_, usdc_, asset_);
+        v.usdc -= uint128(usdc_);
+        v.asset -= uint128(asset_);
+        address to = v.payout;
+        if (usdc_ > 0) _send(usdc, to, usdc_);
+        if (asset_ > 0) _send(assets[v.assetId].token, to, asset_);
+        emit Withdrawn(id_, to, usdc_, asset_);
+    }
+
+    /// @notice Start a payout change. It can be applied after PAYOUT_DELAY and cancelled any time before:
+    /// a stolen key cannot redirect funds faster than the owner (or an alert) can react.
+    function requestPayout(uint256 id_, address payout_) external onlyVaultOwner(id_) {
+        if (payout_ == address(0)) revert BadPlan();
+        Vault storage v = vaults[id_];
+        v.pendingPayout = payout_;
+        v.payoutReadyAt = uint64(block.timestamp) + PAYOUT_DELAY;
+        emit PayoutRequested(id_, payout_, v.payoutReadyAt);
+    }
+
+    function applyPayout(uint256 id_) external onlyVaultOwner(id_) {
+        Vault storage v = vaults[id_];
+        if (v.pendingPayout == address(0) || block.timestamp < v.payoutReadyAt) revert Timelocked(v.payoutReadyAt);
+        v.payout = v.pendingPayout;
+        v.pendingPayout = address(0);
+        v.payoutReadyAt = 0;
+        emit PayoutChanged(id_, v.payout);
+    }
+
+    function cancelPayout(uint256 id_) external onlyVaultOwner(id_) {
+        vaults[id_].pendingPayout = address(0);
+        vaults[id_].payoutReadyAt = 0;
+        emit PayoutCancelled(id_);
     }
 
     function updatePlan(uint256 id_, Plan calldata plan_) external onlyVaultOwner(id_) {
@@ -185,17 +253,18 @@ contract VaultHub is AbstractCallback {
         emit PlanUpdated(id_);
     }
 
-    // ---------------------------------------------------------------- execution
+    // ---------------------------------------------------------------- brain callbacks
 
-    /// @notice Entry point for the asset brain's callback. The network replaces `rc` with the brain's address.
+    /// @notice Execute a batch for an asset. The network replaces `rc` with the calling brain's address.
     function execute(address rc, uint32 assetId, uint256 round, int256 distanceBps, bool trendUp, uint256 cursor)
         external
         onlyServiceProvider
-        onlyCallbackSender(rc)
+        onlyBrain(assetId, rc)
     {
         bytes32 key = keccak256(abi.encode(assetId, round, cursor));
         if (batchDone[key]) { emit Skipped(assetId, round, cursor, DUPLICATE); return; }
         if (paused) { emit Skipped(assetId, round, cursor, PAUSED); return; }
+        if (assets[assetId].breaker) { emit Skipped(assetId, round, cursor, BREAKER); return; }
         try this.runBatch(assetId, round, distanceBps, trendUp, cursor) returns (uint256 next, bool more) {
             batchDone[key] = true;
             emit BatchDone(assetId, round, next, more);
@@ -205,14 +274,18 @@ contract VaultHub is AbstractCallback {
         }
     }
 
-    struct Batch {
-        uint256[] ids;
-        uint256[] nets;
-        uint256[] mults;
-        uint256[] fees;
-        uint256 n;
-        uint256 total;
+    /// @notice The asset's brain stops its execution at once, for example when the pool price leaves the
+    /// Chainlink price. Only the guardian or admin can reset it.
+    function tripBreaker(address rc, uint32 assetId, uint8 reason, int256 detail)
+        external
+        onlyServiceProvider
+        onlyBrain(assetId, rc)
+    {
+        assets[assetId].breaker = true;
+        emit BreakerTripped(assetId, reason, detail);
     }
+
+    // ---------------------------------------------------------------- batch
 
     /// @notice One batch, atomic: sizing, one swap, pro rata split. Self-call only, so a failed swap or a stale
     /// oracle reverts the whole batch and execute() records a skip instead.
@@ -241,16 +314,20 @@ contract VaultHub is AbstractCallback {
         b.mults = new uint256[](size);
         b.fees = new uint256[](size);
         uint256[] storage list = _assetVaults[assetId_];
+        uint256 feeTotal;
         for (uint256 i = from_; i < to_; i++) {
-            (uint256 net, uint256 mult, uint256 fee) = _size(list[i], round_, distanceBps_, trendUp_);
+            uint256 id = list[i];
+            (uint256 net, uint256 mult, uint256 fee) = _size(id, round_, distanceBps_, trendUp_);
             if (net == 0) continue;
-            b.ids[b.n] = list[i];
+            b.ids[b.n] = id;
             b.nets[b.n] = net;
             b.mults[b.n] = mult;
             b.fees[b.n] = fee;
             b.n++;
             b.total += net;
+            feeTotal += fee;
         }
+        if (feeTotal > 0) feesAccrued += feeTotal;    // one write for the batch
     }
 
     /// Split the swap output pro rata; rounding dust goes to the last vault so balances sum exactly.
@@ -259,7 +336,7 @@ contract VaultHub is AbstractCallback {
         for (uint256 k = 0; k < b_.n; k++) {
             uint256 share = k + 1 == b_.n ? out_ - given : (out_ * b_.nets[k]) / b_.total;
             given += share;
-            vaults[b_.ids[k]].asset += share;
+            vaults[b_.ids[k]].asset += uint128(share);
             emit Bought(b_.ids[k], round_, b_.nets[k] + b_.fees[k], share, b_.mults[k], b_.fees[k]);
         }
     }
@@ -286,13 +363,20 @@ contract VaultHub is AbstractCallback {
 
     // ---------------------------------------------------------------- admin
 
-    function listAsset(address token_, address pool_, address oracle_, uint8 decimals_, bool usdcIsToken0_,
-        uint16 slippageBps_) external onlyAdmin returns (uint32 id)
+    function listAsset(address token_, address pool_, address oracle_, address brain_, uint8 decimals_,
+        bool usdcIsToken0_, uint16 slippageBps_) external onlyAdmin returns (uint32 id)
     {
         require(slippageBps_ > 0 && slippageBps_ <= 300, "slippage");
         id = ++assetCount;
-        assets[id] = Asset(token_, pool_, oracle_, decimals_, usdcIsToken0_, slippageBps_, true);
-        emit AssetListed(id, token_, pool_, oracle_);
+        assets[id] = Asset(token_, decimals_, usdcIsToken0_, slippageBps_, true, false, pool_, oracle_, brain_);
+        emit AssetListed(id, token_, pool_, oracle_, brain_);
+    }
+
+    /// @notice A brain can only trigger buys inside each vault's own limits and pause its asset;
+    /// it never moves funds out. Replacing one is still logged.
+    function setAssetBrain(uint32 assetId_, address brain_) external onlyAdmin {
+        assets[assetId_].brain = brain_;
+        emit AssetBrainSet(assetId_, brain_);
     }
 
     function setAssetSlippage(uint32 assetId_, uint16 slippageBps_) external onlyAdmin {
@@ -315,10 +399,16 @@ contract VaultHub is AbstractCallback {
         guardian = guardian_;
     }
 
-    /// @notice The guardian (or admin) stops execution. Withdrawals keep working.
+    /// @notice The guardian (or admin) stops all execution. Withdrawals keep working.
     function setPaused(bool paused_) external {
         if (msg.sender != guardian && msg.sender != admin) revert NotGuardian(msg.sender);
         paused = paused_;
+    }
+
+    function resetBreaker(uint32 assetId_) external {
+        if (msg.sender != guardian && msg.sender != admin) revert NotGuardian(msg.sender);
+        assets[assetId_].breaker = false;
+        emit BreakerReset(assetId_);
     }
 
     function sweepFees(address to_) external onlyAdmin {
@@ -395,10 +485,9 @@ contract VaultHub is AbstractCallback {
         }
         if (want > v.usdc) want = v.usdc;
         if (want < MIN_BUY) return (0, 0, 0);
-        v.usdc -= want;
-        v.spentInWindow += uint128(want);
+        v.usdc -= uint128(want);
+        if (v.monthlyCap > 0) v.spentInWindow += uint128(want);
         fee = (want * feeBps) / 10000;
-        feesAccrued += fee;
         net = want - fee;
     }
 
@@ -419,8 +508,9 @@ contract VaultHub is AbstractCallback {
     }
 
     function _deposit(uint256 id_, uint256 amount_) internal {
+        if (amount_ == 0 || amount_ > type(uint128).max - vaults[id_].usdc) revert BadAmount();
         if (!IERC20V2(usdc).transferFrom(msg.sender, address(this), amount_)) revert TransferFailed();
-        vaults[id_].usdc += amount_;
+        vaults[id_].usdc += uint128(amount_);
         emit Deposited(id_, msg.sender, amount_);
     }
 

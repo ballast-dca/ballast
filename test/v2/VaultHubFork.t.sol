@@ -28,9 +28,9 @@ contract VaultHubForkTest is Test {
 
     function setUp() public {
         vm.createSelectFork(vm.envOr("BASE_RPC", string("https://base-rpc.publicnode.com")));
-        hub = new VaultHub(IPayable(payable(PROXY)), RC, USDC);
-        btcId = hub.listAsset(CBBTC, BTC_POOL, BTC_USD, 8, true, 100);
-        ethId = hub.listAsset(WETH, ETH_POOL, ETH_USD, 18, false, 100);
+        hub = new VaultHub(IPayable(payable(PROXY)), USDC);
+        btcId = hub.listAsset(CBBTC, BTC_POOL, BTC_USD, RC, 8, true, 100);
+        ethId = hub.listAsset(WETH, ETH_POOL, ETH_USD, RC, 18, false, 100);
     }
 
     function _open(uint32 asset_, uint128 amount_, uint256 dep_) internal returns (uint256 id) {
@@ -38,7 +38,7 @@ contract VaultHubForkTest is Test {
         deal(USDC, u, dep_);
         vm.startPrank(u);
         IERC20F(USDC).approve(address(hub), dep_);
-        id = hub.createVault(asset_, VaultHub.Plan(amount_, 7 days, 0, 1, 5, 300, 30), dep_);
+        id = hub.createVault(asset_, VaultHub.Plan(amount_, 7 days, 0, 1, 5, 300, 30), dep_, address(0));
         vm.stopPrank();
     }
 
