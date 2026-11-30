@@ -158,7 +158,9 @@ Withdrawals work even while execution is paused.
 3. BallastBrainV2 on Reactive. (written; 12 loop tests run brain, callback proxy and hub together,
    relaying callbacks and hub events the way the network does). Next: `check_rc_source` with the
    Reactive MCP, confirm the Base callback gas limit, then testnet end to end.
-4. Dashboard v2: create a vault, plan builder with a backtest preview.
+4. Dashboard v2: `docs/plan.html`, a plan builder that replays the exact hub and brain rules on daily
+   closes since 2019 against plain DCA, and builds the approve and `createVault` calldata (checked byte for
+   byte against `cast`). The create button stays off until the hub address is filled in. (built)
 5. Fee module, then audit.
 
 ## Verified inputs (Nov 29, 2026, read on-chain)
