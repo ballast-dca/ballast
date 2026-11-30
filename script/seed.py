@@ -4,9 +4,11 @@ EMA20/50/200 (seeded from the first close, then standard EMA) and Wilder
 ATR14 over completed UTC days only, in 8-decimal feed units, matching what
 BallastBrain computes on-chain from the Chainlink feed afterwards.
 
-    python script/seed.py
+    python script/seed.py          # v1 BallastBrain.seed (with ATR14)
+    python script/seed.py --v2     # BallastBrainV2.seed (no ATR)
 """
 import json
+import sys
 import time
 import urllib.request
 
@@ -44,7 +46,10 @@ def main():
     print(f"{len(c)} days, close {closes[-1]:,.2f}, EMA20 {emas[20]:,.2f}, EMA50 {emas[50]:,.2f}, "
           f"EMA200 {emas[200]:,.2f}, ATR14 {atr:,.2f}, regime {'UP' if up else 'DOWN'}")
     e8 = lambda v: str(round(v * 1e8))
-    print("SEED_ARGS=" + " ".join([str(today), e8(closes[-1]), e8(emas[20]), e8(emas[50]), e8(emas[200]), e8(atr)]))
+    args = [str(today), e8(closes[-1]), e8(emas[20]), e8(emas[50]), e8(emas[200])]
+    if "--v2" not in sys.argv:
+        args.append(e8(atr))
+    print("SEED_ARGS=" + " ".join(args))
 
 
 if __name__ == "__main__":
