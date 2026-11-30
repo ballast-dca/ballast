@@ -322,13 +322,13 @@ contract VaultHubTest is Test {
         hub.setBatchSize(30);
         for (uint256 i = 0; i < 70; i++) _open(i % 2 == 0 ? alice : bob, btcId, 1e6, 10e6);
         vm.expectEmit(true, true, false, true);
-        emit VaultHub.BatchDone(btcId, 1, 30, true);   // batch size set to 30 above
+        emit VaultHub.BatchDone(btcId, 1, 30, true, BTC, btcOracle.updatedAt());   // batch size 30, price sampled
         _exec(btcId, 1, 0, true, 0);
         assertEq(_usdcIn(30), 9e6);
         assertEq(_usdcIn(31), 10e6, "not in the first batch");
         _exec(btcId, 1, 0, true, 30);
         vm.expectEmit(true, true, false, true);
-        emit VaultHub.BatchDone(btcId, 1, 70, false);
+        emit VaultHub.BatchDone(btcId, 1, 70, false, BTC, btcOracle.updatedAt());
         _exec(btcId, 1, 0, true, 60);
         assertEq(_usdcIn(70), 9e6);
         uint256 sum;

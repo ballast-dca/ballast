@@ -6,9 +6,13 @@ pragma solidity ^0.8.29;
 // It reads four streams and only ever sends two kinds of callback, both to the hub and both confined to
 // its own asset by the hub's onlyBrain check:
 //
-//   1. Chainlink <asset>/USD AnswerUpdated on Base -> daily closes, EMA20/50/200, the distance from the
-//      200-day average and the trend. One market state, computed once for everyone.
-//      An update that jumps further than `jumpBps` from the last one trips the asset's breaker at once.
+//   1. Market state from price samples: every VaultHub round event carries the asset's Chainlink price, read
+//      through the feed's proxy on Base. From those samples the brain keeps daily closes, EMA20/50/200, the
+//      distance from the 200-day average and the trend. One market state, computed once for everyone.
+//      A sample that jumps further than `jumpBps` from the last one trips the asset's breaker.
+//      Optional: subscribe to the feed's aggregator directly (`setFeed`) for breakers within seconds. It costs a
+//      reaction per feed update (hundreds a day on volatile days) and must be repointed when Chainlink swaps the
+//      aggregator behind the proxy, so it is off by default.
 //   2. Cron10000 -> a round: execute(round, cursor 0) with the round's distance and trend snapshotted.
 //   3. VaultHub BatchDone(asset) -> while `more`, the next batch at `nextCursor`. No keeper, no queue.
 //      VaultHub Skipped(asset) -> the round ends; every vault is still due and the next tick retries.
@@ -41,7 +45,6 @@ contract BallastBrainV2 is AbstractReactive {
 
     address private immutable _owner;
     uint256 private immutable _chainId;       // Base
-    address private immutable _feed;          // Chainlink <asset>/USD aggregator on Base
     uint256 private immutable _vaultCreated;
     uint256 private immutable _batchDone;
     uint256 private immutable _skipped;
@@ -49,6 +52,7 @@ contract BallastBrainV2 is AbstractReactive {
 
     address public hub;
     uint32 public assetId;
+    address public feed;                      // optional: Chainlink aggregator on Base (not the proxy), or zero
 
     // Settings (owner).
     uint64 public execGasLimit = 2_000_000;   // a 40-vault batch measured 1.40M gas on the live Base pools
@@ -62,6 +66,7 @@ contract BallastBrainV2 is AbstractReactive {
     bool public seeded;
     uint256 public day;
     uint256 public lastPrice;
+    uint256 public lastSampleAt;              // updatedAt of the newest sample, so old or repeated ones are ignored
     uint256 public prevClose;
     uint256 public ema20;
     uint256 public ema50;
@@ -82,13 +87,14 @@ contract BallastBrainV2 is AbstractReactive {
     bool public breakerRequested;             // set on a trip, cleared when the hub reports the reset
 
     // `payable` so the contract can be funded at deployment.
+    /// @param feed_ Chainlink aggregator to subscribe to directly, or zero to rely on the hub's samples alone.
     constructor(uint256 chainId_, address feed_) payable {
         _owner = msg.sender;
         _chainId = chainId_;
-        _feed = feed_;
+        feed = feed_;
         _vaultCreated = uint256(keccak256("VaultCreated(uint256,address,uint32,uint256,uint64,uint8)"));
-        _batchDone = uint256(keccak256("BatchDone(uint32,uint256,uint256,bool)"));
-        _skipped = uint256(keccak256("Skipped(uint32,uint256,uint256,uint8)"));
+        _batchDone = uint256(keccak256("BatchDone(uint32,uint256,uint256,bool,uint256,uint256)"));
+        _skipped = uint256(keccak256("Skipped(uint32,uint256,uint256,uint8,uint256,uint256)"));
         _breakerReset = uint256(keccak256("BreakerReset(uint32)"));
         _subscribeCore();
     }
@@ -146,7 +152,15 @@ contract BallastBrainV2 is AbstractReactive {
         jumpBps = jumpBps_;
     }
 
-    /// @notice Stop paying for price and cron reactions. Hub events only arrive after hub activity.
+    /// @notice Subscribe to a Chainlink aggregator directly (zero to stop). Repoint it when Chainlink swaps the
+    /// aggregator behind the proxy; until then the old one simply goes quiet and the hub's samples carry on.
+    function setFeed(address feed_) external onlyOwner {
+        if (feed != address(0)) _unsubscribeFeed(feed);
+        feed = feed_;
+        if (feed_ != address(0)) _subscribeFeed(feed_);
+    }
+
+    /// @notice Stop paying for cron and feed reactions. Hub events only arrive after hub activity.
     function pause() external onlyOwner {
         _unsubscribeCore();
     }
@@ -176,7 +190,7 @@ contract BallastBrainV2 is AbstractReactive {
             _onCron();
         } else if (log_.chainId != _chainId) {
             return;
-        } else if (log_.contractAddress == _feed) {
+        } else if (feed != address(0) && log_.contractAddress == feed) {
             _onPrice(log_);
         } else if (log_.contractAddress == hub) {
             _onHub(log_);
@@ -208,23 +222,30 @@ contract BallastBrainV2 is AbstractReactive {
         int256 answer = int256(log_.topic1);
         if (answer <= 0) return;
         // forge-lint: disable-next-line(unsafe-typecast)
-        uint256 price = uint256(answer);
-        uint256 bucket = abi.decode(log_.data, (uint256)) / DAY;
+        _sample(uint256(answer), abi.decode(log_.data, (uint256)));
+    }
+
+    /// @dev One price observation, from the hub or the feed. The first sample of a new UTC day closes the
+    /// previous day at the last price seen.
+    function _sample(uint256 price_, uint256 at_) internal {
+        if (price_ == 0 || at_ <= lastSampleAt) return;
+        lastSampleAt = at_;
 
         if (!breakerRequested && lastPrice != 0 && jumpBps != 0) {
-            uint256 move = price > lastPrice ? price - lastPrice : lastPrice - price;
+            uint256 move = price_ > lastPrice ? price_ - lastPrice : lastPrice - price_;
             if (move * 10000 > lastPrice * jumpBps) {
                 // forge-lint: disable-next-line(unsafe-typecast)
-                int256 detail = ((int256(price) - int256(lastPrice)) * 10000) / int256(lastPrice);
+                int256 detail = ((int256(price_) - int256(lastPrice)) * 10000) / int256(lastPrice);
                 _trip(ORACLE_JUMP, detail);
             }
         }
 
+        uint256 bucket = at_ / DAY;
         if (bucket > day) {
             _closeDay(lastPrice);
             day = bucket;
         }
-        lastPrice = price;
+        lastPrice = price_;
     }
 
     function _onHub(LogRecord calldata log_) internal {
@@ -233,8 +254,10 @@ contract BallastBrainV2 is AbstractReactive {
         uint256 asset = t == _vaultCreated ? log_.topic3 : log_.topic1;
         if (asset != uint256(assetId)) return;
         if (t == _batchDone) {
+            (uint256 next, bool more, uint256 price, uint256 at) =
+                abi.decode(log_.data, (uint256, bool, uint256, uint256));
+            _sample(price, at);
             if (!inProgress || log_.topic2 != mainRound) return;     // a fast round, or an old one
-            (uint256 next, bool more) = abi.decode(log_.data, (uint256, bool));
             if (more && next > mainCursor) {
                 mainCursor = next;
                 lastProgressAt = block.timestamp;
@@ -244,8 +267,9 @@ contract BallastBrainV2 is AbstractReactive {
                 emit RoundEnded(mainRound, true);
             }
         } else if (t == _skipped) {
+            (, uint8 reason, uint256 price, uint256 at) = abi.decode(log_.data, (uint256, uint8, uint256, uint256));
+            _sample(price, at);
             if (!inProgress || log_.topic2 != mainRound) return;
-            (, uint8 reason) = abi.decode(log_.data, (uint256, uint8));
             if (reason == DUPLICATE) return;
             // Paused, breaker or a failed swap: nothing was charged, every vault stays due.
             inProgress = false;
@@ -321,12 +345,20 @@ contract BallastBrainV2 is AbstractReactive {
 
     // subscribe() and unsubscribe() share the same six arguments: an unsubscribe that differs does nothing.
     function _subscribeCore() internal {
-        SYSTEM.subscribe(_chainId, _feed, ANSWER_UPDATED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        if (feed != address(0)) _subscribeFeed(feed);
         SYSTEM.subscribe(block.chainid, CRON_EMITTER, CRON10000, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
     }
 
     function _unsubscribeCore() internal {
-        SYSTEM.unsubscribe(_chainId, _feed, ANSWER_UPDATED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        if (feed != address(0)) _unsubscribeFeed(feed);
         SYSTEM.unsubscribe(block.chainid, CRON_EMITTER, CRON10000, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+    }
+
+    function _subscribeFeed(address feed_) internal {
+        SYSTEM.subscribe(_chainId, feed_, ANSWER_UPDATED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+    }
+
+    function _unsubscribeFeed(address feed_) internal {
+        SYSTEM.unsubscribe(_chainId, feed_, ANSWER_UPDATED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
     }
 }

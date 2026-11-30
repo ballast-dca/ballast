@@ -58,8 +58,12 @@ contract VaultHub is AbstractCallback {
     event Bought(uint256 indexed vaultId_, uint256 indexed round_, uint256 usdcIn_, uint256 assetOut_,
         uint256 multX100_, uint256 fee_);
     event Held(uint256 indexed vaultId_, uint256 indexed round_);    // Gated mode, downtrend: period skipped
-    event BatchDone(uint32 indexed assetId_, uint256 indexed round_, uint256 nextCursor_, bool more_);
-    event Skipped(uint32 indexed assetId_, uint256 indexed round_, uint256 cursor_, uint8 reason_);
+    // Every round event carries the asset's Chainlink price, read through the feed's proxy, so the brain keeps
+    // its market state from events it already receives instead of paying for every feed update.
+    event BatchDone(uint32 indexed assetId_, uint256 indexed round_, uint256 nextCursor_, bool more_,
+        uint256 price_, uint256 updatedAt_);
+    event Skipped(uint32 indexed assetId_, uint256 indexed round_, uint256 cursor_, uint8 reason_,
+        uint256 price_, uint256 updatedAt_);
 
     uint8 public constant ACCUMULATE = 1;   // always buy, sized by the dial
     uint8 public constant GATED = 2;        // buy only while the trend is up
@@ -263,16 +267,27 @@ contract VaultHub is AbstractCallback {
     {
         // Keyed by brain too, so a replacement brain that restarts its rounds is never mistaken for a duplicate.
         bytes32 key = keccak256(abi.encode(rc, assetId, round, cursor));
-        if (batchDone[key]) { emit Skipped(assetId, round, cursor, DUPLICATE); return; }
-        if (paused) { emit Skipped(assetId, round, cursor, PAUSED); return; }
-        if (assets[assetId].breaker) { emit Skipped(assetId, round, cursor, BREAKER); return; }
+        (uint256 price, uint256 at) = _sample(assets[assetId].oracle);
+        if (batchDone[key]) { emit Skipped(assetId, round, cursor, DUPLICATE, price, at); return; }
+        if (paused) { emit Skipped(assetId, round, cursor, PAUSED, price, at); return; }
+        if (assets[assetId].breaker) { emit Skipped(assetId, round, cursor, BREAKER, price, at); return; }
         try this.runBatch(assetId, round, distanceBps, trendUp, cursor) returns (uint256 next, bool more) {
             batchDone[key] = true;
-            emit BatchDone(assetId, round, next, more);
+            emit BatchDone(assetId, round, next, more, price, at);
         } catch {
             // Nothing was charged and every vault is still due: the next tick retries.
-            emit Skipped(assetId, round, cursor, BATCH_FAILED);
+            emit Skipped(assetId, round, cursor, BATCH_FAILED, price, at);
         }
+    }
+
+    /// @dev The feed's latest answer, or zeros if it reverts or is not positive. Never reverts: a broken feed must
+    /// not stop the round events the brain relies on (the swap guard still rejects it).
+    function _sample(address oracle_) internal view returns (uint256 price, uint256 at) {
+        try IAggregatorV2(oracle_).latestRoundData() returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80) {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            if (answer > 0) return (uint256(answer), updatedAt);
+        } catch { }
+        return (0, 0);
     }
 
     /// @notice The asset's brain stops its execution at once, for example when the pool price leaves the

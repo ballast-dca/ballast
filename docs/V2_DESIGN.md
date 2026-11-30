@@ -15,10 +15,12 @@ Status: in development on the `v2` branch. Nothing here is deployed or audited.
 **Security first, with Reactive as the guard.** Reactive decides in about a second and our first mainnet
 loop crossed two chains in about 3 seconds. That speed is used for protection, not just convenience:
 
-- Per-asset circuit breakers. Each asset's brain watches its Chainlink feed. If one update moves further than
-  `jumpBps` (default 15%) it calls `tripBreaker` and that asset stops trading within seconds; only the guardian
-  or admin resets it. Other assets keep running. The pool price is guarded at swap time on Base instead: every
-  swap carries a minimum out derived from Chainlink, so a pool pushed away from the oracle reverts the batch and
+- Per-asset circuit breakers. Each asset's brain follows its Chainlink price (see Price samples below). If the
+  price moves further than `jumpBps` (default 15%) between samples it calls `tripBreaker` and that asset stops
+  trading; only the guardian or admin resets it. Other assets keep running. With the default hub samples the
+  breaker reacts at the round after the move (about 2.2 hours apart); an asset that needs it within seconds can
+  also subscribe to its feed directly. Every swap is guarded at execution time on Base either way: it carries a
+  minimum out derived from the live Chainlink price, so a pool pushed away from the oracle reverts the batch and
   charges nothing. Watching the pool from Reactive would mean reacting to every Swap event on a busy pool, and
   each reaction is billed.
 - Batch keys include the brain's address, so a replacement brain that restarts its round numbers is never
@@ -112,10 +114,30 @@ by the batch already on its way or by the next tick.
 
 `src/v2/BallastBrainV2.sol`, one per asset. Subscriptions:
 
-- Chainlink `AnswerUpdated` for the asset's feed on Base: daily closes, EMA20/50/200, distance and trend.
 - Cron10000: start a scheduled round (`roundGap` sets a minimum spacing; 0 means every tick).
 - VaultHub `VaultCreated` filtered by asset in topic3; `BatchDone`, `Skipped` and `BreakerReset`
   filtered by asset in topic1. The brain checks the asset topic again before acting.
+- Optional: Chainlink `AnswerUpdated` on the feed's aggregator (`setFeed`), off by default.
+
+### Price samples
+
+Every `BatchDone` and `Skipped` carries the asset's Chainlink price and its `updatedAt`, read by the hub
+through the feed's proxy. The brain keeps its market state from these samples: the first sample of a new
+UTC day closes the previous day at the last price seen, and samples no newer than the last are ignored.
+Rounds run on every cron tick even when no vault is due, so the samples keep coming.
+
+Why not subscribe to the feed directly (v1 does):
+
+- Cost. Each feed update is a billed reaction. On Nov 30, 2026 the BTC/USD feed on Base updated 76 times in
+  two hours (Base now makes a block every 0.2 s), about 10.7 REACT a day for one brain; v1 averaged about
+  3.3 REACT a day over four days. Samples from round events cost about 0.38 REACT a day per asset
+  (`estimate_cost`: 11 cron ticks and about 13 hub events, 0.016 REACT per reaction).
+- Reliability. Feed proxies emit no events; only the aggregator behind them does, and Chainlink replaces
+  aggregators (both feeds below are in phase 3). A brain subscribed to an aggregator goes quiet at the next
+  swap with no error. The hub reads the proxy, which always points at the current aggregator.
+
+The trade-off is resolution: one sample per round instead of every update, so daily closes are the last
+round's price before midnight UTC (at most about 2.2 hours old) and the jump breaker sees moves between rounds.
 
 A scheduled round snapshots the distance and trend once, so every batch of the round uses the same
 market state. `BatchDone(more)` continues it; `Skipped` (paused, breaker, failed swap) ends it and
@@ -123,6 +145,10 @@ the next tick retries with every vault still due. If the hub never answers (a lo
 callback), the round is abandoned after `stallAfter` (default 6 h) and a fresh one starts.
 
 The brain never holds funds or sizes a buy; each vault's dial, cap and cadence are applied on Base.
+
+Callbacks are billed to the recipient on Base in ETH, not to the brain: the hub pays about
+0.00001 ETH per batch (about 0.00013 ETH a day per asset) from its callback reserves, and a reverted or
+skipped callback is still billed. The hub's deployer funds it; the fee module should top it up later.
 
 Known cost: a scheduled round walks every vault of the asset, due or not. That is cheap at hundreds
 of vaults; at larger scale the hub should keep a due-time index so rounds touch only due vaults.
@@ -155,9 +181,9 @@ Withdrawals work even while execution is paused.
 
 1. VaultHub with mock pool and oracle tests, fuzzed invariants. (done)
 2. Fork tests against the real cbBTC/USDC and WETH/USDC pools and Chainlink feeds on Base. (done)
-3. BallastBrainV2 on Reactive. (written; 12 loop tests run brain, callback proxy and hub together,
-   relaying callbacks and hub events the way the network does). Next: `check_rc_source` with the
-   Reactive MCP, confirm the Base callback gas limit, then testnet end to end.
+3. BallastBrainV2 on Reactive. (written; 15 loop tests run brain, callback proxy and hub together,
+   relaying callbacks and hub events the way the network does; `check_rc_source` clean; callback
+   overhead confirmed from the docs). Next: testnet end to end.
 4. Dashboard v2: `docs/plan.html`, a plan builder that replays the exact hub and brain rules on daily
    closes since 2019 against plain DCA, and builds the approve and `createVault` calldata (checked byte for
    byte against `cast`). The create button stays off until the hub address is filled in. (built)
@@ -165,7 +191,11 @@ Withdrawals work even while execution is paused.
 
 ## Verified inputs (Nov 29, 2026, read on-chain)
 
-- Chainlink BTC/USD on Base: `0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F`, 8 decimals.
-- Chainlink ETH/USD on Base: `0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`, 8 decimals.
+- Chainlink BTC/USD on Base, proxy (what the hub reads): `0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F`,
+  8 decimals; aggregator in phase 3 (what emits `AnswerUpdated`): `0xe5ec87a39445b8D5b751b116802A53C5ae7e9Df1`.
+- Chainlink ETH/USD on Base, proxy: `0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`, 8 decimals; aggregator in
+  phase 3: `0x05c84a58FE042275b37db038bAAcD15F410c7bB0`.
+- Callback overhead: the Base proxy keeps back about 150k gas of each callback's limit for its own accounting
+  and payment, so the 2M default leaves about 1.85M for a batch (a 40-vault batch uses 1.40M).
 - Uniswap v3 cbBTC/USDC 0.05%: `0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef` (USDC is token0).
 - Uniswap v3 WETH/USDC 0.05%: `0xd0b53D9277642d899DF5C87A3966A349A798F224`; 0.3%: `0x6c561B446416E1A00E8E93E221854d6eA4171372` (WETH is token0).

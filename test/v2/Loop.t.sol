@@ -75,6 +75,7 @@ contract LoopTest is Test {
     BallastBrainV2 brain;
     uint32 btcId;
     uint32 ethId;
+    uint256 px = BTC;                                  // what the Chainlink feed reports at the next tick
 
     function setUp() public {
         vm.warp(20_800 * DAY + 100);
@@ -91,7 +92,7 @@ contract LoopTest is Test {
         ethPool = new MockPool(weth, usdc, false, 1_650e8);
         hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
 
-        brain = new BallastBrainV2(BASE, address(oracle));
+        brain = new BallastBrainV2(BASE, address(0));    // default: prices come from the hub's round events
         btcId = hub.listAsset(address(cbbtc), address(pool), address(oracle), address(brain), 8, true, 100);
         ethId = hub.listAsset(address(weth), address(ethPool), address(ethOracle), address(0xE7E), 18, false, 100);
         brain.wire(address(hub), btcId, 0);
@@ -166,8 +167,15 @@ contract LoopTest is Test {
     }
 
     function _cron() internal {
-        oracle.set(int256(BTC), block.timestamp);     // the feed stays fresh between ticks
+        oracle.set(int256(px), block.timestamp);      // the feed stays fresh between ticks
+        pool.set(px, pool.haircutBps(), pool.fail());  // and the pool trades at it
         _log(block.chainid, CRON, CRON10000, 0, abi.encode(block.number));
+    }
+
+    function _tick(uint256 price_) internal {
+        px = price_;
+        _cron();
+        _pump();
     }
 
     function _price(uint256 p_) internal {
@@ -200,12 +208,14 @@ contract LoopTest is Test {
     // ---------------------------------------------------------------- tests
 
     function test_SubscribesToItsAssetOnly() public view {
-        // feed + cron at construction, then four hub streams filtered by asset id.
-        assertEq(system.subCount(), 6);
-        (,,, uint256 t1,, uint256 t3) = system.subs(2);
+        // cron at construction (no feed by default), then four hub streams filtered by asset id.
+        assertEq(system.subCount(), 5);
+        (, address e,,,,) = system.subs(0);
+        assertEq(e, CRON, "no feed subscription: prices come from the hub");
+        (,,, uint256 t1,, uint256 t3) = system.subs(1);
         assertEq(t3, btcId, "VaultCreated filtered by asset in topic3");
         assertEq(t1, IGNORE);
-        (,,, t1,,) = system.subs(3);
+        (,,, t1,,) = system.subs(2);
         assertEq(t1, btcId, "BatchDone filtered by asset in topic1");
     }
 
@@ -267,27 +277,69 @@ contract LoopTest is Test {
         assertEq(hub.getVault(1).usdc, 80e6, "retried on the next tick");
     }
 
-    function test_OracleJumpTripsTheBreakerInOneCallback() public {
+    function test_PriceJumpBetweenRoundsTripsTheBreaker() public {
         _openQuiet(2);
-        _price(BTC);
-        _price((BTC * 80) / 100);                          // -20% in one update
+        _tick(BTC);
+        assertEq(brain.lastPrice(), BTC, "sampled from BatchDone");
+        assertEq(hub.getVault(1).usdc, 80e6);
+
+        // Next tick the feed reads 20% lower. That round still buys (the swap is checked against the feed), its
+        // BatchDone carries the new price, and the brain trips the breaker in one callback.
+        vm.warp(block.timestamp + 7 days);
+        _tick((BTC * 80) / 100);
         assertTrue(brain.breakerRequested());
-        assertEq(_pump(), 1);
         (,,,,, bool breaker,,,) = hub.assets(btcId);
         assertTrue(breaker, "asset stopped");
-        _price((BTC * 60) / 100);                          // no repeat trips while it stands
-        assertEq(system.pending(), 0);
 
-        _cron();
-        _pump();
-        assertEq(hub.getVault(1).usdc, 100e6, "no buys while the breaker stands");
-        assertFalse(brain.inProgress());
+        vm.warp(block.timestamp + 7 days);
+        uint256 before = hub.getVault(1).usdc;
+        _tick((BTC * 60) / 100);
+        assertEq(hub.getVault(1).usdc, before, "no buys while the breaker stands");
+        assertFalse(brain.inProgress(), "Skipped ends the round");
+        assertEq(brain.lastPrice(), (BTC * 60) / 100, "Skipped still carries the price");
+        assertEq(system.pending(), 0, "no repeat trips while it stands");
 
         vm.recordLogs();
         hub.resetBreaker(btcId);                            // a human decision
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; i++) _react(logs[i]);
         assertFalse(brain.breakerRequested(), "brain re-arms on BreakerReset");
+    }
+
+    function test_FeedModeTripsWithinSeconds() public {
+        brain.setFeed(address(oracle));                     // optional direct subscription
+        assertEq(brain.feed(), address(oracle));
+        assertEq(system.subCount(), 6);
+        _log(BASE, address(oracle), ANSWER, BTC, abi.encode(block.timestamp));
+        vm.warp(block.timestamp + 30);
+        _log(BASE, address(oracle), ANSWER, (BTC * 80) / 100, abi.encode(block.timestamp));
+        assertTrue(brain.breakerRequested(), "tripped on the feed update itself");
+        assertEq(_pump(), 1);
+        brain.setFeed(address(0));
+        _log(BASE, address(oracle), ANSWER, BTC / 2, abi.encode(block.timestamp + 60));
+        assertEq(brain.lastPrice(), (BTC * 80) / 100, "feed ignored once removed");
+    }
+
+    function test_OldOrRepeatedSamplesAreIgnored() public {
+        _tick(BTC);
+        uint256 at = brain.lastSampleAt();
+        // A second batch of the same round reports the same updatedAt: nothing changes.
+        oracle.set(int256(BTC / 2), at);                    // same timestamp, different answer
+        brain.setJumpBps(0);
+        vm.warp(block.timestamp + 3 hours);
+        _log(block.chainid, CRON, CRON10000, 0, abi.encode(block.number));
+        _pump();
+        assertEq(brain.lastPrice(), BTC, "a sample no newer than the last is ignored");
+    }
+
+    function test_BrokenFeedStillEndsTheRound() public {
+        _openQuiet(1);
+        oracle.set(-1, block.timestamp);
+        _log(block.chainid, CRON, CRON10000, 0, abi.encode(block.number));
+        _pump();
+        assertFalse(brain.inProgress(), "Skipped arrived with a zero price and ended the round");
+        assertEq(brain.lastPrice(), BTC, "a zero sample is ignored");
+        assertEq(hub.getVault(1).usdc, 100e6, "nothing charged");
     }
 
     function test_LostCallbackIsAbandonedAfterStall() public {
@@ -308,10 +360,10 @@ contract LoopTest is Test {
     function test_DailyCloseMovesTheDial() public {
         brain.setJumpBps(0);
         assertEq(brain.distanceBps(), -2000);
-        // A new day's first update closes yesterday at the last price seen.
-        _price(75_000e8);
+        // Samples arrive with each round. The first sample of a new UTC day closes yesterday at the last one.
+        _tick(75_000e8);
         vm.warp(block.timestamp + DAY);
-        _price(76_000e8);
+        _tick(76_000e8);
         assertEq(brain.prevClose(), 75_000e8);
         assertEq(brain.ema200(), 75_000e8);
         assertEq(brain.distanceBps(), 0, "back at the average: the next round buys 1x");
@@ -323,7 +375,7 @@ contract LoopTest is Test {
         _openQuiet(1);
         _cron();
         _pump();
-        BallastBrainV2 next = new BallastBrainV2(BASE, address(oracle));
+        BallastBrainV2 next = new BallastBrainV2(BASE, address(0));
         next.wire(address(hub), btcId, 1);
         next.seed(block.timestamp / DAY, BTC, 61_000e8, 66_000e8, 75_000e8);
         hub.setAssetBrain(btcId, address(next));
