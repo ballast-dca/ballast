@@ -32,7 +32,7 @@ loop crossed two chains in about 3 seconds. That speed is used for protection, n
 - Every brain is confined to its own asset: the hub checks the network-injected sender against that asset's
   registered brain, on top of the callback proxy check.
 - Defense in depth: Chainlink-guarded swaps, stale-oracle skips, atomic batches, caps, a fuzzed accounting
-  invariant; then timelocked admin changes, an audit and a bug bounty.
+  invariant, timelocked admin changes (`AdminTimelock`); then an audit and a bug bounty.
 
 **Privacy, stated honestly.** Balances on a public EVM chain are public; no contract changes that. What
 Ballast does: pooled swaps, so the market sees one aggregate trade per batch instead of each plan's buy
@@ -162,7 +162,12 @@ module is separate from the hub and comes after the core is audited.
 
 ### Roles
 
-- **admin**: lists assets and their brains, sets fees, batch size and the guardian, sweeps accrued fees. A Safe multisig in production.
+- **admin**: lists assets and their brains, sets fees, batch size and the guardian, sweeps accrued fees. In
+  production this is `AdminTimelock` (`src/v2/AdminTimelock.sol`): a Safe multisig queues each change in public,
+  it waits at least 48 hours (the delay itself and the proposer can only change through the same delay), then
+  anyone can run it within 14 days. The guardian can cancel anything queued, so vault owners always see an admin
+  change coming and can withdraw first. A guardian key that is compromised can pause, reset a breaker or cancel
+  queued changes, but never move funds or change the plan rules.
 - **guardian**: can pause execution and reset breakers, never move funds.
 - **asset brain** (a reactive contract): can execute batches and trip the breaker for its own asset only.
 - **vault owner**: the only one who can change a plan or withdraw from it. Anyone can deposit USDC into a vault (gift plans).
@@ -187,7 +192,8 @@ Withdrawals work even while execution is paused.
 4. Dashboard v2: `docs/plan.html`, a plan builder that replays the exact hub and brain rules on daily
    closes since 2019 against plain DCA, and builds the approve and `createVault` calldata (checked byte for
    byte against `cast`). The create button stays off until the hub address is filled in. (built)
-5. Fee module, then audit.
+5. Timelocked admin. (built; 9 tests drive the real hub through it)
+6. Fee module, then audit.
 
 ## Verified inputs (Nov 29, 2026, read on-chain)
 
