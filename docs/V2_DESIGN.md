@@ -174,6 +174,37 @@ module is separate from the hub and comes after the core is audited.
 
 Withdrawals work even while execution is paused.
 
+## Trust and failure review (Dec 1, 2026)
+
+Who can do what, and what the worst case is:
+
+- **Vault owner:** changes their own plan, withdraws to their payout address (48 h to change it).
+- **Admin (AdminTimelock, a Safe proposing):** lists assets, swaps a brain, sets fee (max 0.5%), batch size,
+  slippage (max 3%), sequencer feed, roles. Every change waits 48 h in public. No function moves vault funds;
+  `sweepFees` only touches accrued fees. Roles can never be set to zero.
+- **Guardian:** pause, reset a breaker, cancel queued admin changes. Worst case: stops buying. Withdrawals keep
+  working while paused.
+- **Asset brain (Reactive):** triggers batches and trips its asset's breaker. A wrong or malicious brain can only
+  mis-size buys inside each vault's own limits (its `maxMult`, monthly cap and due time); every swap is still
+  checked against the live Chainlink price, so it cannot buy at a bad price or take funds.
+- **Brain owner key (on Reactive):** seeds the market state once (it cannot be reseeded), sets the breaker
+  threshold within 5% to 50% (it cannot be switched off), gas limits above Reactive's floor, round timing,
+  the optional feed, pause. Worst case: a stopped or mis-sized brain, bounded as above. This key is not behind the
+  timelock; it should be a hardware wallet, and a production brain should be redeployed with no owner powers
+  beyond pause once parameters settle.
+- **Reactive Network:** delivers callbacks through its proxy on Base, which injects the requesting brain's address.
+  If Reactive stops, Ballast stops buying; funds stay in the hub and remain withdrawable. Nothing depends on an
+  off-chain server or keeper.
+- **Chainlink:** the price guard on every swap (max 2 h old) plus the L2 sequencer uptime feed: no swaps while
+  Base's sequencer is down or within an hour of it restarting (`setSequencerFeed`, live feed
+  `0xBCF85224fc0756B9Fa45aA7892530B47e10b6433`, checked in the fork tests).
+- **Uniswap pools:** a pool pushed away from Chainlink makes the swap revert; the batch charges nothing and retries.
+
+Interoperability: Reactive delivers callbacks to Ethereum, Arbitrum, Base, BNB Chain, Avalanche, HyperEVM,
+Unichain and Robinhood Chain (registry read Nov 30, 2026). The same hub can be deployed on any of them that has
+native USDC, Chainlink feeds and deep pools; each deployment gets its own brains, all on Reactive. A brain is cheap
+(about 0.38 REACT a day), so more chains and assets mean more REACT consumed, not more servers.
+
 ## Measured on a Base fork (Nov 29, 2026)
 
 - Live cbBTC/USDC 0.05% pool: a batch filled at about 0.14% over the Chainlink price, pool fee included.

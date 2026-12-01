@@ -29,6 +29,8 @@ import { AbstractReactive } from "@reactive/src/base/AbstractReactive.sol";
 contract BallastBrainV2 is AbstractReactive {
     error NotOwner(address caller_);
     error AlreadyWired();
+    error AlreadySeeded();
+    error OutOfRange();
 
     event RoundStarted(uint256 indexed round_, bool fast_, uint256 cursor_, int256 distanceBps_, bool up_);
     event RoundEnded(uint256 indexed round_, bool completed_);
@@ -122,11 +124,13 @@ contract BallastBrainV2 is AbstractReactive {
         SYSTEM.subscribe(_chainId, hub_, _breakerReset, a, REACTIVE_IGNORE, REACTIVE_IGNORE);
     }
 
-    /// @notice Seed the market state from completed daily candles (off-chain), in feed units.
+    /// @notice Seed the market state from completed daily candles (off-chain), in feed units. Once only: after
+    /// that the state follows the chain alone, so the owner key cannot steer the dial later.
     function seed(uint256 day_, uint256 prevClose_, uint256 ema20_, uint256 ema50_, uint256 ema200_)
         external
         onlyOwner
     {
+        if (seeded) revert AlreadySeeded();
         day = day_;
         prevClose = prevClose_;
         lastPrice = prevClose_;
@@ -138,6 +142,7 @@ contract BallastBrainV2 is AbstractReactive {
     }
 
     function setGasLimits(uint64 exec_, uint64 trip_) external onlyOwner {
+        if (exec_ < 500_000 || trip_ < 100_000) revert OutOfRange();   // below Reactive's floor nothing arrives
         execGasLimit = exec_;
         tripGasLimit = trip_;
     }
@@ -148,7 +153,9 @@ contract BallastBrainV2 is AbstractReactive {
         fastGap = fastGap_;
     }
 
+    /// @notice Breaker threshold, 5% to 50%. It cannot be switched off.
     function setJumpBps(uint256 jumpBps_) external onlyOwner {
+        if (jumpBps_ < 500 || jumpBps_ > 5000) revert OutOfRange();
         jumpBps = jumpBps_;
     }
 

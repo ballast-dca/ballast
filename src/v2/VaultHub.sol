@@ -42,6 +42,7 @@ contract VaultHub is AbstractCallback {
     error StaleOracle(uint256 updatedAt_);
     error Insufficient(uint256 have_, uint256 want_);
     error Timelocked(uint256 readyAt_);
+    error SequencerDown(uint256 since_);
 
     event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_, address brain_);
     event AssetBrainSet(uint32 indexed assetId_, address brain_);
@@ -79,6 +80,7 @@ contract VaultHub is AbstractCallback {
     uint256 public constant CAP_WINDOW = 30 days;
     uint64 public constant MIN_INTERVAL = 2 hours;    // about one Cron10000 tick
     uint64 public constant PAYOUT_DELAY = 48 hours;
+    uint256 public constant SEQUENCER_GRACE = 1 hours;  // Chainlink's advice: trust L2 prices an hour after a restart
     uint160 private constant MIN_SQRT_PLUS_ONE = 4295128740;
     uint160 private constant MAX_SQRT_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
 
@@ -150,6 +152,7 @@ contract VaultHub is AbstractCallback {
     mapping(uint256 => Vault) internal vaults;
     mapping(bytes32 => bool) public batchDone;
     address private _swapPool;                // set only while runBatch is swapping
+    address public sequencerFeed;             // Chainlink L2 sequencer uptime feed; zero skips the check (testnets)
 
     // `payable` so the hub can be funded for callback payments at deployment.
     // Callbacks are authorized per asset (assets[id].brain), so the library's single sender is unused.
@@ -410,7 +413,12 @@ contract VaultHub is AbstractCallback {
         batchSize = size_;
     }
 
+    function setSequencerFeed(address feed_) external onlyAdmin {
+        sequencerFeed = feed_;
+    }
+
     function setRoles(address admin_, address guardian_) external onlyAdmin {
+        require(admin_ != address(0) && guardian_ != address(0), "role");   // never lock the hub out
         admin = admin_;
         guardian = guardian_;
     }
@@ -444,6 +452,7 @@ contract VaultHub is AbstractCallback {
     // ---------------------------------------------------------------- swap
 
     function _swapUsdcForAsset(Asset memory a_, uint256 amount_) internal returns (uint256 out) {
+        _checkSequencer();
         (, int256 answer,, uint256 updatedAt,) = IAggregatorV2(a_.oracle).latestRoundData();
         if (answer <= 0 || block.timestamp - updatedAt > MAX_ORACLE_AGE) revert StaleOracle(updatedAt);
         // asset out at the oracle price: usdc(6) * 10^dec * 1e8 / (price(8) * 1e6)
@@ -464,6 +473,15 @@ contract VaultHub is AbstractCallback {
         // forge-lint: disable-next-line(unsafe-typecast)
         out = uint256(-(zeroForOne ? d1 : d0));
         if (out == 0 || out < minOut) revert TooLittleOut(out, minOut);
+    }
+
+    /// @dev On an L2, prices can look fresh while the sequencer is down or has just restarted. Chainlink's
+    /// uptime feed answers 0 when the sequencer is up; startedAt is when that status began.
+    function _checkSequencer() internal view {
+        address f = sequencerFeed;
+        if (f == address(0)) return;
+        (, int256 status, uint256 startedAt,,) = IAggregatorV2(f).latestRoundData();
+        if (status != 0 || block.timestamp - startedAt < SEQUENCER_GRACE) revert SequencerDown(startedAt);
     }
 
     /// @notice Uniswap v3 swap callback: pay the USDC owed, only to the pool this batch is swapping on.

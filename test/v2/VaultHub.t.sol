@@ -336,6 +336,31 @@ contract VaultHubTest is Test {
         assertEq(sum, cbbtc.balanceOf(address(hub)));
     }
 
+    function test_SequencerDownOrJustRestartedChargesNothing() public {
+        MockOracle seq = new MockOracle();
+        hub.setSequencerFeed(address(seq));
+        uint256 id = _open(alice, btcId, 10e6, 100e6);
+
+        seq.set(1, block.timestamp - 3 hours);                   // 1 = sequencer down
+        _exec(btcId, 1, 0, true, 0);
+        assertEq(_usdcIn(id), 100e6, "down: batch skipped, nothing charged");
+
+        seq.set(0, block.timestamp - 30 minutes);                // back up, but inside the grace hour
+        _exec(btcId, 2, 0, true, 0);
+        assertEq(_usdcIn(id), 100e6, "grace: still skipped");
+
+        seq.set(0, block.timestamp - 2 hours);                   // up for two hours
+        _exec(btcId, 3, 0, true, 0);
+        assertEq(_usdcIn(id), 90e6, "bought once the sequencer is trusted again");
+    }
+
+    function test_RolesCannotBeZeroed() public {
+        vm.expectRevert(bytes("role"));
+        hub.setRoles(address(0), address(this));
+        vm.expectRevert(bytes("role"));
+        hub.setRoles(address(this), address(0));
+    }
+
     // ---------------------------------------------------------------- access
 
     function test_OnlyProxyAndTheAssetsOwnBrainExecute() public {

@@ -325,7 +325,7 @@ contract LoopTest is Test {
         uint256 at = brain.lastSampleAt();
         // A second batch of the same round reports the same updatedAt: nothing changes.
         oracle.set(int256(BTC / 2), at);                    // same timestamp, different answer
-        brain.setJumpBps(0);
+        brain.setJumpBps(5000);
         vm.warp(block.timestamp + 3 hours);
         _log(block.chainid, CRON, CRON10000, 0, abi.encode(block.number));
         _pump();
@@ -358,7 +358,7 @@ contract LoopTest is Test {
     }
 
     function test_DailyCloseMovesTheDial() public {
-        brain.setJumpBps(0);
+        brain.setJumpBps(5000);
         assertEq(brain.distanceBps(), -2000);
         // Samples arrive with each round. The first sample of a new UTC day closes yesterday at the last one.
         _tick(75_000e8);
@@ -395,10 +395,16 @@ contract LoopTest is Test {
     function test_OnlyOwnerConfigures() public {
         vm.startPrank(address(0xBAD));
         vm.expectRevert(abi.encodeWithSelector(BallastBrainV2.NotOwner.selector, address(0xBAD)));
-        brain.setJumpBps(0);
+        brain.setJumpBps(5000);
         vm.expectRevert(abi.encodeWithSelector(BallastBrainV2.NotOwner.selector, address(0xBAD)));
         brain.seed(0, 1, 1, 1, 1);
         vm.stopPrank();
+        vm.expectRevert(BallastBrainV2.AlreadySeeded.selector);
+        brain.seed(0, 1, 1, 1, 1);
+        vm.expectRevert(BallastBrainV2.OutOfRange.selector);
+        brain.setJumpBps(0);
+        vm.expectRevert(BallastBrainV2.OutOfRange.selector);
+        brain.setGasLimits(50_000, 150_000);
         vm.expectRevert(BallastBrainV2.AlreadyWired.selector);
         brain.wire(address(hub), ethId, 0);
     }

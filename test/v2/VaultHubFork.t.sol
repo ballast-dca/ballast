@@ -19,6 +19,7 @@ contract VaultHubForkTest is Test {
     address constant ETH_POOL = 0xd0b53D9277642d899DF5C87A3966A349A798F224;   // WETH/USDC 0.05%, WETH token0
     address constant BTC_USD = 0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F;
     address constant ETH_USD = 0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70;
+    address constant SEQUENCER = 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433;   // Chainlink L2 uptime, Base
     address constant PROXY = address(0x9A0);
     address constant RC = address(0x5C4E);
 
@@ -31,6 +32,7 @@ contract VaultHubForkTest is Test {
         hub = new VaultHub(IPayable(payable(PROXY)), USDC);
         btcId = hub.listAsset(CBBTC, BTC_POOL, BTC_USD, RC, 8, true, 100);
         ethId = hub.listAsset(WETH, ETH_POOL, ETH_USD, RC, 18, false, 100);
+        hub.setSequencerFeed(SEQUENCER);                    // live Base uptime feed: every fork test checks it
     }
 
     function _open(uint32 asset_, uint128 amount_, uint256 dep_) internal returns (uint256 id) {
