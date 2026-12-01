@@ -43,6 +43,7 @@ contract BallastBrainV2 is AbstractReactive {
     uint256 private constant CRON10000 = 0xd214e1d84db704ed42d37f538ea9bf71e44ba28bc1cc088b2f5deca654677a56;
     address private constant CRON_EMITTER = 0x0000000000000000000000000000000000fffFfF;
     uint256 private constant DAY = 86400;
+    uint256 private constant MAX_FILL = 14;    // keeps a catch-up well under the 900k reaction gas cap
     uint8 private constant DUPLICATE = 1;     // VaultHub skip reason that does not end a round
 
     address private immutable _owner;
@@ -249,7 +250,14 @@ contract BallastBrainV2 is AbstractReactive {
 
         uint256 bucket = at_ / DAY;
         if (bucket > day) {
-            _closeDay(lastPrice);
+            // One close per elapsed day, so a gap in samples does not bend the averages away from a daily
+            // series. Days with no sample close at the last price seen; at most MAX_FILL are filled at once.
+            uint256 missed = bucket - day;
+            if (missed > MAX_FILL) missed = MAX_FILL;
+            for (uint256 i = 0; i < missed; i++) {
+                _closeDay(lastPrice);
+                day++;
+            }
             day = bucket;
         }
         lastPrice = price_;

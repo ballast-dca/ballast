@@ -179,10 +179,10 @@ Withdrawals work even while execution is paused.
 Who can do what, and what the worst case is:
 
 - **Vault owner:** changes their own plan, withdraws to their payout address (48 h to change it).
-- **Admin (AdminTimelock, a Safe proposing):** lists assets, swaps a brain, sets fee (max 0.5%), batch size,
-  slippage (max 3%), sequencer feed, roles. Every change waits 48 h in public. No function moves vault funds;
+- **Admin (AdminTimelock, a Safe proposing):** lists assets, swaps a brain, sets fee (max 0.5%), opening fee
+  (max 5 USDC), batch size (max 45), slippage (max 1%), sequencer feed, roles. Every change waits 48 h in public. No function moves vault funds;
   `sweepFees` only touches accrued fees. Roles can never be set to zero.
-- **Guardian:** pause, reset a breaker, cancel queued admin changes. Worst case: stops buying. Withdrawals keep
+- **Guardian:** pause, reset a breaker, cancel queued admin changes (but not changes to who governs). Worst case: stops buying. Withdrawals keep
   working while paused.
 - **Asset brain (Reactive):** triggers batches and trips its asset's breaker. A wrong or malicious brain can only
   mis-size buys inside each vault's own limits (its `maxMult`, monthly cap and due time); every swap is still
@@ -204,6 +204,30 @@ Interoperability: Reactive delivers callbacks to Ethereum, Arbitrum, Base, BNB C
 Unichain and Robinhood Chain (registry read Nov 30, 2026). The same hub can be deployed on any of them that has
 native USDC, Chainlink feeds and deep pools; each deployment gets its own brains, all on Reactive. A brain is cheap
 (about 0.38 REACT a day), so more chains and assets mean more REACT consumed, not more servers.
+
+## Internal audit (Dec 1, 2026)
+
+An internal adversarial review, not a substitute for an external audit. Every finding below was proved with a
+forge test before the fix, and each has a regression test now (`test/v2/AuditFixes.t.sol`).
+
+- **High, fixed: one vault could halt an asset.** A plan with an enormous `interval` made the next-due addition
+  overflow, so every batch containing it reverted and every round restarted at it. Intervals are now capped at
+  365 days and the schedule math runs in uint256.
+- **Medium, fixed: free empty-vault spam.** Vaults cost nothing to open and were written every round even when
+  empty, adding callbacks billed to the hub and reactions billed to the brain. Opening a vault now costs a fee
+  (default 1 USDC, at most 5, paid into protocol fees), and empty vaults are skipped with one storage read:
+  a batch of 40 empty vaults fell from 782k to 280k gas. Remaining: a due-time index so rounds skip them entirely.
+- **Medium, reduced: front-running the pooled swap.** Slippage is capped at 1% (was 3%); list assets at 30 to 50
+  bps. Remaining: an oracle-derived price limit on the swap, which needs partial-fill accounting.
+- **Medium, fixed: the timelock guardian could veto its own replacement.** Calls that change who governs (anything
+  on the timelock itself, and `setRoles` on the hub) can no longer be cancelled by the guardian.
+- **Low, fixed: the swap callback paid whatever the pool asked.** It now pays exactly the batch's USDC, only when
+  the asset side flows out, and the output is measured from the hub's balance rather than taken from the pool.
+- **Low, fixed: decimals and token order were assumed.** `listAsset` now requires an 8-decimal feed, the token's
+  real decimals and the pool's actual token order.
+- **Info, fixed:** batch size capped at 45 (about 1.67M gas at the 37k per vault measured on the live pools);
+  a malformed oracle reply cannot revert a round; several missed days each get a daily close (up to 14);
+  `coverDebt` and `withdrawEth` for the hub's callback ETH; the timelock rejects a mismatched `msg.value`.
 
 ## Measured on a Base fork (Nov 29, 2026)
 

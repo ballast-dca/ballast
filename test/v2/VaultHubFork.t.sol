@@ -30,6 +30,7 @@ contract VaultHubForkTest is Test {
     function setUp() public {
         vm.createSelectFork(vm.envOr("BASE_RPC", string("https://base-rpc.publicnode.com")));
         hub = new VaultHub(IPayable(payable(PROXY)), USDC);
+        hub.setCreateFee(0);                          // existing balance math; the fee has its own test
         btcId = hub.listAsset(CBBTC, BTC_POOL, BTC_USD, RC, 8, true, 100);
         ethId = hub.listAsset(WETH, ETH_POOL, ETH_USD, RC, 18, false, 100);
         hub.setSequencerFeed(SEQUENCER);                    // live Base uptime feed: every fork test checks it

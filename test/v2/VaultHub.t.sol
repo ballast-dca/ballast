@@ -40,6 +40,7 @@ contract MockToken {
 }
 
 contract MockOracle {
+    uint8 public decimals = 8;
     int256 public price;
     uint256 public updatedAt;
 
@@ -137,6 +138,7 @@ contract VaultHubTest is Test {
         btcPool = new MockPool(usdc, cbbtc, true, BTC);     // USDC is token0, like cbBTC/USDC on Base
         ethPool = new MockPool(weth, usdc, false, ETH);     // WETH is token0, like WETH/USDC on Base
         hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+        hub.setCreateFee(0);                          // existing balance math; the fee has its own test
         btcId = hub.listAsset(address(cbbtc), address(btcPool), address(btcOracle), BTC_BRAIN, 8, true, 100);
         ethId = hub.listAsset(address(weth), address(ethPool), address(ethOracle), ETH_BRAIN, 18, false, 100);
         for (uint256 i = 0; i < 2; i++) {

@@ -24,6 +24,7 @@ contract TestnetForkTest is Test {
         tbtc = new TestToken("Ballast Test BTC", "tBTC", 8);
         pool = new OraclePool(usdc, tbtc, true, IFeed(FEED));
         hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+        hub.setCreateFee(0);                          // existing balance math; the fee has its own test
         btcId = hub.listAsset(address(tbtc), address(pool), FEED, BRAIN, 8, true, 100);
     }
 

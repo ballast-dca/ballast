@@ -14,17 +14,21 @@ import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
 
 interface IERC20V2 {
+    function decimals() external view returns (uint8);
     function balanceOf(address account_) external view returns (uint256);
     function transfer(address to_, uint256 amount_) external returns (bool);
     function transferFrom(address from_, address to_, uint256 amount_) external returns (bool);
 }
 
 interface IUniswapV3PoolV2 {
+    function token0() external view returns (address);
+    function token1() external view returns (address);
     function swap(address recipient_, bool zeroForOne_, int256 amountSpecified_, uint160 sqrtPriceLimitX96_,
         bytes calldata data_) external returns (int256 amount0_, int256 amount1_);
 }
 
 interface IAggregatorV2 {
+    function decimals() external view returns (uint8);
     function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80);
 }
 
@@ -43,6 +47,8 @@ contract VaultHub is AbstractCallback {
     error Insufficient(uint256 have_, uint256 want_);
     error Timelocked(uint256 readyAt_);
     error SequencerDown(uint256 since_);
+    error BadListing();
+    error BadCallback(int256 usdcDelta_, int256 assetDelta_);
 
     event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_, address brain_);
     event AssetBrainSet(uint32 indexed assetId_, address brain_);
@@ -79,6 +85,10 @@ contract VaultHub is AbstractCallback {
     uint256 public constant MIN_BUY = 1e5;            // 0.10 USDC: smaller buys are not worth a swap
     uint256 public constant CAP_WINDOW = 30 days;
     uint64 public constant MIN_INTERVAL = 2 hours;    // about one Cron10000 tick
+    uint64 public constant MAX_INTERVAL = 365 days;   // keeps schedule math far from overflow
+    uint16 public constant MAX_SLIPPAGE_BPS = 100;    // the most a batch may lose to the pool versus Chainlink
+    uint16 public constant MAX_BATCH = 45;            // about 1.67M gas at ~37k a vault (live pools): under the 1.85M usable callback gas
+    uint256 public constant MAX_CREATE_FEE = 5e6;     // 5 USDC
     uint64 public constant PAYOUT_DELAY = 48 hours;
     uint256 public constant SEQUENCER_GRACE = 1 hours;  // Chainlink's advice: trust L2 prices an hour after a restart
     uint160 private constant MIN_SQRT_PLUS_ONE = 4295128740;
@@ -153,6 +163,11 @@ contract VaultHub is AbstractCallback {
     mapping(bytes32 => bool) public batchDone;
     address private _swapPool;                // set only while runBatch is swapping
     address public sequencerFeed;             // Chainlink L2 sequencer uptime feed; zero skips the check (testnets)
+    uint256 private _swapOwed;                // USDC the current swap may take, set only while swapping
+    bool private _swapUsdc0;                  // whether USDC is token0 in the current swap's pool
+    // Taken from a new vault's first deposit into protocol fees. Each vault adds work to every round (a slot
+    // walked, callbacks billed in ETH, reactions billed in REACT), so opening one is not free: spam is costly.
+    uint256 public createFee = 1e6;
 
     // `payable` so the hub can be funded for callback payments at deployment.
     // Callbacks are authorized per asset (assets[id].brain), so the library's single sender is unused.
@@ -191,6 +206,8 @@ contract VaultHub is AbstractCallback {
     {
         if (!assets[assetId_].listed) revert BadAsset(assetId_);
         _checkPlan(plan_);
+        uint256 fee = createFee;
+        if (deposit_ < fee) revert BadAmount();
         id = ++vaultCount;
         Vault storage v = vaults[id];
         v.owner = msg.sender;
@@ -202,6 +219,10 @@ contract VaultHub is AbstractCallback {
         _assetVaults[assetId_].push(id);
         emit VaultCreated(id, msg.sender, assetId_, plan_.amount, plan_.interval, plan_.mode);
         if (deposit_ > 0) _deposit(id, deposit_);
+        if (fee > 0) {
+            v.usdc -= uint128(fee);
+            feesAccrued += fee;
+        }
     }
 
     /// @notice Anyone can add USDC to a vault (gift plans); it belongs to the vault's owner.
@@ -286,10 +307,11 @@ contract VaultHub is AbstractCallback {
     /// @dev The feed's latest answer, or zeros if it reverts or is not positive. Never reverts: a broken feed must
     /// not stop the round events the brain relies on (the swap guard still rejects it).
     function _sample(address oracle_) internal view returns (uint256 price, uint256 at) {
-        try IAggregatorV2(oracle_).latestRoundData() returns (uint80, int256 answer, uint256, uint256 updatedAt, uint80) {
-            // forge-lint: disable-next-line(unsafe-typecast)
-            if (answer > 0) return (uint256(answer), updatedAt);
-        } catch { }
+        (bool ok, bytes memory ret) = oracle_.staticcall(abi.encodeCall(IAggregatorV2.latestRoundData, ()));
+        if (!ok || ret.length < 160) return (0, 0);
+        (, int256 answer,, uint256 updatedAt,) = abi.decode(ret, (uint80, int256, uint256, uint256, uint80));
+        // forge-lint: disable-next-line(unsafe-typecast)
+        if (answer > 0) return (uint256(answer), updatedAt);
         return (0, 0);
     }
 
@@ -385,7 +407,11 @@ contract VaultHub is AbstractCallback {
     function listAsset(address token_, address pool_, address oracle_, address brain_, uint8 decimals_,
         bool usdcIsToken0_, uint16 slippageBps_) external onlyAdmin returns (uint32 id)
     {
-        require(slippageBps_ > 0 && slippageBps_ <= 300, "slippage");
+        require(slippageBps_ > 0 && slippageBps_ <= MAX_SLIPPAGE_BPS, "slippage");
+        // The swap guard assumes an 8-decimal USD feed, the token's real decimals and the pool's token order.
+        if (IAggregatorV2(oracle_).decimals() != 8 || IERC20V2(token_).decimals() != decimals_) revert BadListing();
+        (address t0, address t1) = usdcIsToken0_ ? (usdc, token_) : (token_, usdc);
+        if (IUniswapV3PoolV2(pool_).token0() != t0 || IUniswapV3PoolV2(pool_).token1() != t1) revert BadListing();
         id = ++assetCount;
         assets[id] = Asset(token_, decimals_, usdcIsToken0_, slippageBps_, true, false, pool_, oracle_, brain_);
         emit AssetListed(id, token_, pool_, oracle_, brain_);
@@ -399,7 +425,7 @@ contract VaultHub is AbstractCallback {
     }
 
     function setAssetSlippage(uint32 assetId_, uint16 slippageBps_) external onlyAdmin {
-        require(slippageBps_ > 0 && slippageBps_ <= 300, "slippage");
+        require(slippageBps_ > 0 && slippageBps_ <= MAX_SLIPPAGE_BPS, "slippage");
         assets[assetId_].slippageBps = slippageBps_;
     }
 
@@ -409,8 +435,23 @@ contract VaultHub is AbstractCallback {
     }
 
     function setBatchSize(uint16 size_) external onlyAdmin {
-        require(size_ > 0 && size_ <= 100, "batch");
+        require(size_ > 0 && size_ <= MAX_BATCH, "batch");
         batchSize = size_;
+    }
+
+    function setCreateFee(uint256 fee_) external onlyAdmin {
+        require(fee_ <= MAX_CREATE_FEE, "fee");
+        createFee = fee_;
+    }
+
+    /// @notice Settle callback debt from the hub's ETH balance. Anyone may call it.
+    function coverDebt() external {
+        _coverDebt();
+    }
+
+    /// @notice Move the hub's callback ETH (never vault funds, which are USDC and the assets), e.g. to a new hub.
+    function withdrawEth(address payable to_, uint256 amount_) external onlyAdmin {
+        _pay(to_, amount_);
     }
 
     function setSequencerFeed(address feed_) external onlyAdmin {
@@ -460,8 +501,11 @@ contract VaultHub is AbstractCallback {
         uint256 expected = (amount_ * (10 ** a_.decimals) * 1e2) / uint256(answer);
         uint256 minOut = (expected * (10000 - a_.slippageBps)) / 10000;
         bool zeroForOne = a_.usdcIsToken0;    // USDC in
+        uint256 before = IERC20V2(a_.token).balanceOf(address(this));
         _swapPool = a_.pool;
-        (int256 d0, int256 d1) = IUniswapV3PoolV2(a_.pool).swap(
+        _swapOwed = amount_;
+        _swapUsdc0 = zeroForOne;
+        IUniswapV3PoolV2(a_.pool).swap(
             address(this),
             zeroForOne,
             // forge-lint: disable-next-line(unsafe-typecast)
@@ -470,8 +514,9 @@ contract VaultHub is AbstractCallback {
             ""
         );
         _swapPool = address(0);
-        // forge-lint: disable-next-line(unsafe-typecast)
-        out = uint256(-(zeroForOne ? d1 : d0));
+        _swapOwed = 0;
+        // Count what actually arrived, not what the pool reports.
+        out = IERC20V2(a_.token).balanceOf(address(this)) - before;
         if (out == 0 || out < minOut) revert TooLittleOut(out, minOut);
     }
 
@@ -487,9 +532,15 @@ contract VaultHub is AbstractCallback {
     /// @notice Uniswap v3 swap callback: pay the USDC owed, only to the pool this batch is swapping on.
     function uniswapV3SwapCallback(int256 amount0Delta_, int256 amount1Delta_, bytes calldata) external {
         if (msg.sender != _swapPool || msg.sender == address(0)) revert NotPool(msg.sender);
-        int256 owed = amount0Delta_ > 0 ? amount0Delta_ : amount1Delta_;
+        (int256 usdcDelta, int256 assetDelta) =
+            _swapUsdc0 ? (amount0Delta_, amount1Delta_) : (amount1Delta_, amount0Delta_);
+        // Pay exactly the batch's USDC, and only for a swap that hands the asset out.
         // forge-lint: disable-next-line(unsafe-typecast)
-        _send(usdc, msg.sender, uint256(owed));
+        if (usdcDelta <= 0 || uint256(usdcDelta) != _swapOwed || assetDelta >= 0) {
+            revert BadCallback(usdcDelta, assetDelta);
+        }
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _send(usdc, msg.sender, uint256(usdcDelta));
     }
 
     // ---------------------------------------------------------------- internals
@@ -499,10 +550,12 @@ contract VaultHub is AbstractCallback {
         returns (uint256 net, uint256 mult, uint256 fee)
     {
         Vault storage v = vaults[id_];
-        if (v.paused || block.timestamp < v.nextDue) return (0, 0, 0);
+        // An empty vault is skipped without writing anything; it stays due and buys once it is topped up.
+        if (v.usdc < MIN_BUY || v.paused || block.timestamp < v.nextDue) return (0, 0, 0);
         // Schedule the next period first: a missed period is not bought twice.
-        uint64 due = v.nextDue + v.interval;
-        v.nextDue = due > block.timestamp ? due : uint64(block.timestamp) + v.interval;
+        uint256 due = uint256(v.nextDue) + v.interval;
+        if (due <= block.timestamp) due = block.timestamp + v.interval;
+        v.nextDue = uint64(due);
         if (v.mode == GATED && !trendUp_) {
             emit Held(id_, round_);
             return (0, 0, 0);
@@ -526,7 +579,7 @@ contract VaultHub is AbstractCallback {
     }
 
     function _checkPlan(Plan calldata p_) internal pure {
-        if (p_.amount == 0 || p_.interval < MIN_INTERVAL) revert BadPlan();
+        if (p_.amount == 0 || p_.interval < MIN_INTERVAL || p_.interval > MAX_INTERVAL) revert BadPlan();
         if (p_.mode != ACCUMULATE && p_.mode != GATED) revert BadPlan();
         if (p_.maxMult < 100 || p_.maxMult > 500 || p_.perPct > 50 || p_.overheat > 300) revert BadPlan();
     }

@@ -91,6 +91,7 @@ contract LoopTest is Test {
         pool = new MockPool(usdc, cbbtc, true, BTC);
         ethPool = new MockPool(weth, usdc, false, 1_650e8);
         hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+        hub.setCreateFee(0);                          // existing balance math; the fee has its own test
 
         brain = new BallastBrainV2(BASE, address(0));    // default: prices come from the hub's round events
         btcId = hub.listAsset(address(cbbtc), address(pool), address(oracle), address(brain), 8, true, 100);

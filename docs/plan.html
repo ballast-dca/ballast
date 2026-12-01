@@ -180,6 +180,7 @@ const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const BASE = { hex: "0x2105", add: null };
 
 const FEE = 0.0015;              // protocol 0.1% + pool 0.05%
+const CREATE_FEE = 1;            // USDC, VaultHub.createFee (anti-spam: each vault adds work to every round)
 const CAP_WINDOW = 30;           // days, as in VaultHub
 const MIN_BUY = 0.10;
 const DAY_MS = 86400000;
@@ -253,7 +254,7 @@ function simulate(p) {
         spent += want;
         out.maxBuy = Math.max(out.maxBuy, want);
         out.buysN++;
-        out.buys.push({ i, mult: p.mode === 2 ? Math.round((want / p.amount) * 100) : mult });
+        out.buys.push({ i, mult: p.mode === 2 ? Math.round((want / p.amount) * 100) : mult, usd: want });
       }
     }
     out.days.push({ i, price, avg: S.e200[i],
@@ -303,10 +304,18 @@ function render() {
   const unit = p.asset;
   const S = r.S;
 
+  // Honest by default: lead with cost per coin and the extra cash it took, side by side.
+  let busiest = 0;
+  for (let k = 0, j = 0, run = 0; k < r.buys.length; k++) {
+    run += r.buys[k].usd;
+    while (r.buys[k].i - r.buys[j].i >= 30) run -= r.buys[j++].usd;
+    busiest = Math.max(busiest, run);
+  }
+  const per1k = (units, put) => (units / put) * 1000;
   $("cards").innerHTML = [
-    card("Ballast plan put in", fmtUsd(b.put), `${r.buysN} buys, biggest ${fmtUsd(r.maxBuy)}`),
-    card("Worth today", fmtUsd(bVal), `${fmtPct(bVal / b.put - 1)} on the money put in`),
     card("Average cost", fmtPx(bAvg), `${fmtPct(bAvg / qAvg - 1)} vs plain DCA's ${fmtPx(qAvg)}`),
+    card("Cash it took", fmtUsd(b.put), `${fmtPct(b.put / q.put - 1)} vs plain DCA's ${fmtUsd(q.put)}`),
+    card("Busiest 30 days", fmtUsd(busiest), `biggest single buy ${fmtUsd(r.maxBuy)}; plain DCA ${fmtUsd(p.amount * Math.ceil(30 / p.every))}`),
   ].join("");
 
   const rows = [
@@ -316,6 +325,8 @@ function render() {
     ["Average cost", fmtPx(bAvg), fmtPx(qAvg)],
     ["Worth today", fmtUsd(bVal), fmtUsd(qVal)],
     ["Return", fmtPct(bVal / b.put - 1), fmtPct(qVal / q.put - 1)],
+    [unit + " per $1,000 put in", per1k(b.units, b.put).toFixed(unit === "BTC" ? 5 : 4),
+      per1k(q.units, q.put).toFixed(unit === "BTC" ? 5 : 4)],
   ];
   if (p.mode === 2) rows.splice(2, 0, ["Waiting in USDC", fmtUsd(b.cash), "$0"]);
   $("cmp").innerHTML = rows.map((row, k) => k === 0
@@ -439,10 +450,14 @@ function renderCreate(p) {
   const r = simulate(p);
   // Typical spend per period over the replay, so the runway reflects the dial, not just the base amount.
   const per = r.buysN ? r.ballast.spent / Math.max(1, Math.floor((r.days.length - 1) / p.every) + 1) : p.amount;
-  const periods = per > 0 ? Math.floor(dep / per) : 0;
-  $("runway").textContent = dep > 0
-    ? `About ${periods} ${periods === 1 ? "period" : "periods"} at this plan's average spend; anyone can top it up.`
-    : "You can also open it empty and deposit later.";
+  const usable = Math.max(0, dep - CREATE_FEE);
+  const periods = per > 0 ? Math.floor(usable / per) : 0;
+  // Worst case: every period at the biggest multiplier, which is exactly when the vault should not run dry.
+  const worst = Math.floor(usable / ((p.amount * (p.mode === 2 ? 100 : p.max)) / 100));
+  $("runway").textContent = dep >= CREATE_FEE
+    ? `About ${periods} ${periods === 1 ? "period" : "periods"} at this plan's average spend, but only ${worst} in a ` +
+      `long crash at the biggest buy. Anyone can top it up. Opening a vault costs ${CREATE_FEE} USDC.`
+    : `The first deposit must cover the ${CREATE_FEE} USDC opening fee.`;
   const po = payoutValue();
   const hub = HUB || "0x<VaultHub on Base, once deployed>";
   $("calldata").textContent =
