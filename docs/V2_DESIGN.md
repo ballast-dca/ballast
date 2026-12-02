@@ -256,7 +256,10 @@ forge test before the fix, and each has a regression test now (`test/v2/AuditFix
   8 decimals; aggregator in phase 3 (what emits `AnswerUpdated`): `0xe5ec87a39445b8D5b751b116802A53C5ae7e9Df1`.
 - Chainlink ETH/USD on Base, proxy: `0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70`, 8 decimals; aggregator in
   phase 3: `0x05c84a58FE042275b37db038bAAcD15F410c7bB0`.
-- Callback overhead: the Base proxy keeps back about 150k gas of each callback's limit for its own accounting
-  and payment, so the 2M default leaves about 1.85M for a batch (a 40-vault batch uses 1.40M).
+- Callback overhead: the Base proxy keeps about 130k gas of each callback's limit (traced on mainnet,
+  Dec 2, 2026), so the 2M default leaves about 1.87M for a batch (a 40-vault batch uses about 1.5M). The loop
+  tests now deliver every callback with this overhead removed. Lesson from v1: its daily MarketMood callback
+  asked for 200k, about 42k reached the contract, and the ~210k `setMood` never landed; the weekly buy (600k)
+  works. v2's gas limits have floors (1M for batches, 250k for the breaker) so this cannot recur.
 - Uniswap v3 cbBTC/USDC 0.05%: `0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef` (USDC is token0).
 - Uniswap v3 WETH/USDC 0.05%: `0xd0b53D9277642d899DF5C87A3966A349A798F224`; 0.3%: `0x6c561B446416E1A00E8E93E221854d6eA4171372` (WETH is token0).

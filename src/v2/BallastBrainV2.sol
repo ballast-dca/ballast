@@ -59,7 +59,7 @@ contract BallastBrainV2 is AbstractReactive {
 
     // Settings (owner).
     uint64 public execGasLimit = 2_000_000;   // a 40-vault batch measured 1.40M gas on the live Base pools
-    uint64 public tripGasLimit = 150_000;
+    uint64 public tripGasLimit = 300_000;     // the Base proxy keeps ~130k of every limit; tripBreaker uses ~15k
     uint256 public roundGap;                  // minimum seconds between scheduled rounds; 0 = every tick
     uint256 public stallAfter = 6 hours;      // a round with no answer from the hub for this long is abandoned
     uint256 public fastGap = 60;              // minimum seconds between fast rounds for new vaults
@@ -143,7 +143,9 @@ contract BallastBrainV2 is AbstractReactive {
     }
 
     function setGasLimits(uint64 exec_, uint64 trip_) external onlyOwner {
-        if (exec_ < 500_000 || trip_ < 100_000) revert OutOfRange();   // below Reactive's floor nothing arrives
+        // The Base proxy keeps about 130k of each limit before the hub sees any; v1's 200k mood callback left
+        // ~42k for a ~210k call and never landed. These floors keep both calls well clear of that.
+        if (exec_ < 1_000_000 || trip_ < 250_000) revert OutOfRange();
         execGasLimit = exec_;
         tripGasLimit = trip_;
     }

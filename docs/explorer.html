@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ballast: proof of execution</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #14181f; --muted: #5b6573; --line: #e3e7ec;
+    --accent: #2756fc; --good: #0f9d6e; --warn: #c47a12; --bad: #c2413a; --track: #e9edf2;
+    --react: #2756fc; --base: #0f9d6e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0b0e13; --card: #131821; --ink: #e8edf3; --muted: #93a0b0; --line: #232b37;
+      --accent: #6b8cff; --good: #2fbf8f; --warn: #e0a94a; --bad: #e06666; --track: #1d2430;
+      --react: #6b8cff; --base: #2fbf8f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { margin: 0; font-size: 30px; letter-spacing: -0.02em; }
+  h2 { font-size: 16px; margin: 30px 0 10px; }
+  .tag { color: var(--muted); margin: 4px 0 22px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; min-width: 0; }
+  .k { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .v { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .s { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .loop { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; margin-bottom: 12px; }
+  .loop-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: baseline; justify-content: space-between; }
+  .loop-title { font-weight: 600; }
+  .when { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .elapsed { font-weight: 700; font-variant-numeric: tabular-nums; }
+  .steps { display: grid; grid-template-columns: 22px 1fr; gap: 6px 10px; margin-top: 10px; align-items: start; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 5px; }
+  .dot.r { background: var(--react); } .dot.b { background: var(--base); } .dot.x { background: var(--track); border: 1px solid var(--muted); }
+  .step { font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+  .chain { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 0 7px; margin-right: 6px; }
+  a { color: var(--accent); }
+  code { font-size: 12px; }
+  #status { color: var(--muted); font-size: 13px; margin: 10px 0 4px; }
+  .bar { height: 6px; border-radius: 4px; background: var(--track); overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .note { font-size: 13px; color: var(--muted); margin-top: 18px; }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 12px; }
+  .filters button { font: inherit; font-size: 13px; border-radius: 99px; border: 1px solid var(--line); padding: 4px 12px;
+    background: var(--card); color: var(--ink); cursor: pointer; }
+  .filters button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Proof of execution</h1>
+  <p class="tag">Every loop Ballast has run, read live from Reactive Network and Base by your browser. No server, no keeper:
+    each Base transaction below is a callback that Reactive Network delivered because the Ballast contract on Reactive
+    asked for it.</p>
+
+  <div class="grid">
+    <div class="card"><div class="k">Loops completed</div><div class="v" id="nLoops">...</div><div class="s" id="nSplit"></div></div>
+    <div class="card"><div class="k">Reactive to Base</div><div class="v" id="lat">...</div><div class="s">median, decision to execution</div></div>
+    <div class="card"><div class="k">cbBTC bought</div><div class="v" id="btc">...</div><div class="s" id="usd"></div></div>
+    <div class="card"><div class="k">REACT reserves</div><div class="v" id="react">...</div><div class="s">funding the brain's reactions</div></div>
+  </div>
+
+  <div id="status">Reading both chains...</div>
+  <div class="bar"><div id="prog"></div></div>
+
+  <h2>Loops, newest first</h2>
+  <div class="filters" id="filters">
+    <button data-f="all" class="on">All</button><button data-f="buy">Weekly buys</button><button data-f="mood">Daily market mood</button>
+  </div>
+  <div id="loops"></div>
+
+  <p class="note">How to read this: a blue step happened on Reactive Network (the decision), a green step on Base (the
+    execution). Elapsed time runs from the Reactive block to the Base block. Reactive is only as current as the feeds it
+    reads and the origin chain's finality. Contracts:
+    BallastBrain <a href="https://reactscan.net/address/0x1F013aED0ad6069aE1340Df39c95EC1d34B7A205">Reactive</a>,
+    BallastExecutor <a href="https://basescan.org/address/0x617296f5E7174093a6EA7E4C68fe73cef2658d7c">Base</a>,
+    MarketMood <a href="https://basescan.org/address/0x6F9d5d4ce09755DF50281baf66043C069Aeb4964">Base</a>.
+    <a href="./">Live dashboard</a> . <a href="https://github.com/ballast-dca/ballast">Source</a></p>
+</main>
+
+<script>
+const REACTIVE = { rpcs: ["https://mainnet-rpc.rnk.dev/"], scan: "https://reactscan.net/tx/" };
+const BASE = { rpcs: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"], scan: "https://basescan.org/tx/" };
+const BRAIN = "0x1F013aED0ad6069aE1340Df39c95EC1d34B7A205";
+const EXECUTOR = "0x617296f5E7174093a6EA7E4C68fe73cef2658d7c";
+const MOOD = "0x6F9d5d4ce09755DF50281baf66043C069Aeb4964";
+const SYSTEM = "0x8888888888888888888888888888888888888888";
+const REACTIVE_FROM = 10555000;            // just before the brain's deployment
+const REACTIVE_SPAN = 30000;               // the Reactive RPC's getLogs range limit
+const BASE_WINDOW = 9000;                  // blocks searched on Base around the expected time
+const TOPIC = {
+  decision: "0x4601083d4dee34fd72b19ee5c541cc113d5062125625ff98a07f9d61308c2150",
+  dailyClose: "0x103ecba849e1f6c7180b14d31873e7958693a43bb470a5460b7a1c239c2e5ad9",
+  bought: "0x47abb63d521dd2e26fcdd6dd304df0a109af421045f9cf9d53a6d1b7f5c16376",
+  explained: "0xc77b02df2d13c342e16a1f890a151ae84497b79c4633bb42efce84f023609ca7",
+  skipped: "0x918dc9d8b183a2ef15e89248f773d5319d4411c80cb7e0af59e4b4013b32b39d",
+  released: "0x9dbac7ae87f01dc9ba02c211c3c217d5fc19ccb4923859a58260a60ab867589f",
+  mood: "0xe2f808766d82d1c04a778129f4784db5fafb9ab04e0e041d1597790e6f72409e",
+};
+const ACTION = { 1: "release the week's budget, stay in cash", 2: "weekly buy", 3: "buy (trend turned up)",
+  4: "exit to USDC (trend down)", 5: "exit to USDC (stop)" };
+
+const $ = (id) => document.getElementById(id);
+const hex = (n) => "0x" + n.toString(16);
+const word = (data, i) => BigInt("0x" + data.slice(2 + i * 64, 2 + (i + 1) * 64));
+const signed = (w) => (w >= 2n ** 255n ? w - 2n ** 256n : w);
+
+// ---------------------------------------------------------------- rpc
+
+async function rpc(chain, method, params) {
+  let last;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    for (const url of chain.rpcs) {
+      try {
+        const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+        const j = await r.json();
+        if (j.error) throw new Error(j.error.message);
+        return j.result;
+      } catch (e) { last = e; }
+    }
+    await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
+  }
+  throw last;
+}
+
+const blockTime = {};
+async function timeOf(chain, n) {
+  const key = (chain === BASE ? "b" : "r") + n;
+  if (!blockTime[key]) blockTime[key] = Number((await rpc(chain, "eth_getBlockByNumber", [hex(n), false])).timestamp);
+  return blockTime[key];
+}
+
+// ---------------------------------------------------------------- cache (per viewer, optional)
+
+function loadCache() {
+  try { return JSON.parse(localStorage.getItem("ballast-explorer-v1") || "null"); } catch (e) { return null; }
+}
+function saveCache(c) {
+  try { localStorage.setItem("ballast-explorer-v1", JSON.stringify(c)); } catch (e) { /* private mode */ }
+}
+
+// ---------------------------------------------------------------- read
+
+async function brainLogs(head, onProgress) {
+  const cache = loadCache();
+  let from = REACTIVE_FROM, logs = [];
+  if (cache && cache.brain === BRAIN && cache.scanned < head) { from = cache.scanned + 1; logs = cache.logs; }
+  const total = Math.max(1, head - from);
+  for (let b = from; b <= head; b += REACTIVE_SPAN) {      // sequential: the Reactive RPC drops bursts
+    const to = Math.min(head, b + REACTIVE_SPAN - 1);
+    const got = await rpc(REACTIVE, "eth_getLogs", [{ address: BRAIN, fromBlock: hex(b), toBlock: hex(to) }]);
+    logs.push(...got.map((l) => ({ topics: l.topics, data: l.data, block: Number(l.blockNumber), tx: l.transactionHash })));
+    onProgress((to - from) / total);
+  }
+  saveCache({ brain: BRAIN, scanned: head, logs });
+  return logs;
+}
+
+// Base block for a Unix time, from two reference points (Base's block time is steady).
+function baseBlockAt(t, ref) {
+  return Math.round(ref.n0 + ((t - ref.t0) * (ref.n1 - ref.n0)) / (ref.t1 - ref.t0));
+}
+
+async function baseLogsNear(address, topic0, topic1, t, ref) {
+  const centre = baseBlockAt(t, ref);
+  const from = Math.max(ref.n0, centre - 1500), to = Math.min(ref.n1, from + BASE_WINDOW - 1);
+  const topics = [topic0, topic1 || null];
+  return rpc(BASE, "eth_getLogs", [{ address, topics, fromBlock: hex(from), toBlock: hex(to) }]);
+}
+
+async function main() {
+  const [rHeadHex, bHeadHex] = await Promise.all([
+    rpc(REACTIVE, "eth_blockNumber", []), rpc(BASE, "eth_blockNumber", [])]);
+  const rHead = Number(rHeadHex), bHead = Number(bHeadHex);
+  const ref = { n0: 62773000, t0: await timeOf(BASE, 62773000), n1: bHead, t1: await timeOf(BASE, bHead) };
+  const logs = await brainLogs(rHead, (f) => {
+    $("prog").style.width = Math.round(f * 70) + "%";
+    $("status").textContent = `Scanning Reactive Network for the brain's events... ${Math.round(f * 100)}%`;
+  });
+
+  const loops = [];
+  let i = 0;
+  const wanted = logs.filter((l) => l.topics[0] === TOPIC.decision || l.topics[0] === TOPIC.dailyClose);
+  for (const l of wanted) {
+    i++;
+    $("prog").style.width = Math.round(70 + (i / wanted.length) * 30) + "%";
+    $("status").textContent = `Matching each decision to its execution on Base... ${i} of ${wanted.length}`;
+    const rt = await timeOf(REACTIVE, l.block);
+    if (l.topics[0] === TOPIC.decision) {
+      const round = BigInt(l.topics[1]);
+      const action = Number(word(l.data, 0)), mult = Number(word(l.data, 1));
+      const dist = Number(signed(word(l.data, 2))), price = Number(word(l.data, 3)) / 1e8;
+      const ex = await baseLogsNear(EXECUTOR, null, l.topics[1], rt, ref);
+      const loop = { kind: "buy", rt, rBlock: l.block, rTx: l.tx, round, action, mult, dist, price, base: null };
+      for (const e of ex) {
+        if (e.topics[0] === TOPIC.bought) loop.bought = { usdc: Number(word(e.data, 0)) / 1e6, btc: Number(word(e.data, 1)) / 1e8 };
+        if (e.topics[0] === TOPIC.skipped) loop.skipped = Number(word(e.data, 1));
+        if (!loop.base) loop.base = { block: Number(e.blockNumber), tx: e.transactionHash };
+      }
+      loops.push(loop);
+    } else {
+      const day = BigInt(l.topics[1]);
+      const close = Number(word(l.data, 0)) / 1e8, ema200 = Number(word(l.data, 3)) / 1e8, up = word(l.data, 5) === 1n;
+      const ex = await baseLogsNear(MOOD, TOPIC.mood, l.topics[1], rt, ref);
+      const loop = { kind: "mood", rt, rBlock: l.block, rTx: l.tx, day, close, ema200, up, base: null };
+      if (ex.length) loop.base = { block: Number(ex[0].blockNumber), tx: ex[0].transactionHash };
+      loops.push(loop);
+    }
+  }
+  for (const lp of loops) if (lp.base) lp.bt = await timeOf(BASE, lp.base.block);
+
+  const reserves = Number(BigInt(await rpc(REACTIVE, "eth_call",
+    [{ to: SYSTEM, data: "0xd66bd524" + BRAIN.slice(2).toLowerCase().padStart(64, "0") }, "latest"]))) / 1e18;
+  render(loops, reserves);
+}
+
+// ---------------------------------------------------------------- render
+
+let LOOPS = [], FILTER = "all";
+
+function render(loops, reserves) {
+  LOOPS = loops.sort((a, b) => b.rt - a.rt);
+  const done = loops.filter((l) => l.base);
+  const lat = done.map((l) => l.bt - l.rt).sort((a, b) => a - b);
+  const med = lat.length ? lat[Math.floor((lat.length - 1) / 2)] : null;
+  const buys = loops.filter((l) => l.kind === "buy"), moods = loops.filter((l) => l.kind === "mood");
+  const btc = buys.reduce((s, l) => s + (l.bought ? l.bought.btc : 0), 0);
+  const usd = buys.reduce((s, l) => s + (l.bought ? l.bought.usdc : 0), 0);
+  $("nLoops").textContent = `${done.length} of ${loops.length}`;
+  $("nSplit").textContent = `${buys.length} weekly ${buys.length === 1 ? "decision" : "decisions"}, ${moods.length} daily market ${moods.length === 1 ? "mood" : "moods"}`;
+  $("lat").textContent = med === null ? "n/a" : `${med} s`;
+  $("btc").textContent = btc.toFixed(8);
+  $("usd").textContent = `for ${usd.toFixed(2)} USDC`;
+  $("react").textContent = reserves.toFixed(1);
+  $("prog").style.width = "100%";
+  $("status").textContent = `Read ${loops.length} loops from both chains at ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC.`;
+  draw();
+}
+
+const utc = (t) => new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+const link = (chain, tx) => `<a href="${chain.scan}${tx}"><code>${tx.slice(0, 10)}...${tx.slice(-4)}</code></a>`;
+
+function draw() {
+  const show = LOOPS.filter((l) => FILTER === "all" || l.kind === FILTER);
+  $("loops").innerHTML = show.map((l) => {
+    const el = l.base ? `<span class="elapsed">${l.bt - l.rt} s</span> Reactive to Base` : `<span class="elapsed">no Base step found</span>`;
+    let title, decide, exec;
+    if (l.kind === "buy") {
+      title = `Round ${l.round}: ${ACTION[l.action] || "action " + l.action}`;
+      decide = `Brain decided: ${ACTION[l.action] || l.action} at ${(l.mult / 100).toFixed(2)}x, BTC ${(l.dist / 100).toFixed(2)}% vs its 200-day average ($${Math.round(l.price).toLocaleString("en-US")})`;
+      exec = l.bought ? `Executor bought ${l.bought.btc.toFixed(8)} cbBTC for ${l.bought.usdc.toFixed(2)} USDC on Uniswap`
+        : l.skipped ? `Executor skipped (reason ${l.skipped}); nothing was charged` : `Executor acted`;
+    } else {
+      const d = new Date(Number(l.day) * 86400000).toISOString().slice(0, 10);
+      title = `Daily close ${d}`;
+      decide = `Brain closed the day at $${Math.round(l.close).toLocaleString("en-US")}, 200-day average $${Math.round(l.ema200).toLocaleString("en-US")}, trend ${l.up ? "up" : "down"}`;
+      exec = `MarketMood published the day's state on Base`;
+    }
+    return `<div class="loop"><div class="loop-head"><span class="loop-title">${title}</span><span class="when">${utc(l.rt)} . ${el}</span></div>
+      <div class="steps">
+        <div class="dot r"></div><div class="step"><span class="chain">Reactive</span>${decide}. Block ${l.rBlock.toLocaleString("en-US")}, ${link(REACTIVE, l.rTx)}</div>
+        <div class="dot ${l.base ? "b" : "x"}"></div><div class="step"><span class="chain">Base</span>${l.base
+          ? `${exec}. Block ${l.base.block.toLocaleString("en-US")}, ${link(BASE, l.base.tx)}`
+          : l.kind === "mood" ? `Not delivered. Known issue: this callback's gas limit (200k) leaves about 42k after
+            Reactive's proxy keeps its share, and publishing the mood needs about 210k. The buy loop has 600k and works.`
+          : "Not found near the expected time."}</div>
+      </div></div>`;
+  }).join("") || `<p class="s">No loops of this kind yet.</p>`;
+}
+
+$("filters").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  FILTER = b.dataset.f;
+  for (const x of $("filters").children) x.classList.toggle("on", x === b);
+  draw();
+});
+
+main().catch((e) => { $("status").textContent = "Could not read the chains right now: " + e.message + ". Reload to retry."; });
+</script>
+</body>
+</html>

@@ -62,6 +62,7 @@ contract LoopTest is Test {
     uint256 constant BASE = 8453;
     uint256 constant DAY = 86400;
     uint256 constant BTC = 60_000e8;
+    uint256 constant PROXY_OVERHEAD = 130_000;
 
     QueueSystem system;
     MockToken usdc;
@@ -122,7 +123,8 @@ contract LoopTest is Test {
         }
         vm.recordLogs();
         vm.prank(PROXY);
-        (bool ok,) = address(hub).call{ gas: c_.gasLimit }(p);
+        // Measured on mainnet: the Base proxy keeps about 130k gas of each callback's limit for itself.
+        (bool ok,) = address(hub).call{ gas: c_.gasLimit - PROXY_OVERHEAD }(p);
         assertTrue(ok, "callback reverted");
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; i++) {
@@ -405,7 +407,7 @@ contract LoopTest is Test {
         vm.expectRevert(BallastBrainV2.OutOfRange.selector);
         brain.setJumpBps(0);
         vm.expectRevert(BallastBrainV2.OutOfRange.selector);
-        brain.setGasLimits(50_000, 150_000);
+        brain.setGasLimits(1_000_000, 150_000);
         vm.expectRevert(BallastBrainV2.AlreadyWired.selector);
         brain.wire(address(hub), ethId, 0);
     }
