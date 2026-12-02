@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$PATH:$HOME/.foundry/bin"
+export FOUNDRY_PROFILE=v2                               # optimizer on: VaultHub must fit the 24 KB limit
 # shellcheck disable=SC1091
 source script/v2/testnet.env
 

@@ -2,10 +2,12 @@
 # Ballast v2 end to end on testnets: BallastBrainV2 on Reactive Lasna, VaultHub on Base Sepolia with test
 # tokens, an oracle-priced test pool and the live Chainlink BTC/USD feed on Base Sepolia.
 #   ACCOUNT=steady bash script/v2/deploy_testnet.sh
-# Needs Base Sepolia ETH and Lasna lREACT in ACCOUNT. Writes script/v2/testnet.env.
+# Needs about 1.7 lREACT on Lasna (0.017 ETH via the Reactive faucet) and 0.002 Base Sepolia ETH in ACCOUNT.
+# Writes script/v2/testnet.env.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$PATH:$HOME/.foundry/bin"
+export FOUNDRY_PROFILE=v2                               # optimizer on: VaultHub must fit the 24 KB limit
 
 ACCOUNT=${ACCOUNT:-steady}
 SIGN=(--account "$ACCOUNT" --password-file "$HOME/.foundry/$ACCOUNT.pass")
@@ -15,9 +17,9 @@ BASE_ID=84532
 FEED=0x0FB99723Aee6f420beAD13e6bBB79b7E6F034298        # Chainlink BTC/USD proxy on Base Sepolia (the hub reads it)
 PROXY=0x476F44b11F5C942c58f4c8E3d0300E5710743585       # Reactive callback proxy on Base Sepolia
 SYSTEM=0x8888888888888888888888888888888888888888
-BRAIN_FUND=${BRAIN_FUND:-0.2ether}                      # lREACT kept by the brain (pays debt via pay())
-BRAIN_RESERVE=${BRAIN_RESERVE:-2ether}                  # lREACT reserves: about 5 days at 0.38/day
-HUB_RESERVE=${HUB_RESERVE:-0.002ether}                  # Base Sepolia ETH for callback fees
+BRAIN_FUND=${BRAIN_FUND:-0.1ether}                      # lREACT kept by the brain (pays debt via pay())
+BRAIN_RESERVE=${BRAIN_RESERVE:-1.2ether}                # lREACT reserves: about 3 days at 0.38/day
+HUB_RESERVE=${HUB_RESERVE:-0.001ether}                  # Base Sepolia ETH for callback fees
 
 addr() { grep -oE 'Deployed to: 0x[0-9a-fA-F]{40}' | awk '{print $3}'; }
 base() { forge create "$@" --broadcast --rpc-url "$BASE_RPC" "${SIGN[@]}" | addr; }
