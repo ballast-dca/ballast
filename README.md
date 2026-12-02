@@ -136,7 +136,7 @@ flowchart LR
 
 **BallastExecutor** (callback contract, Base) holds USDC and cbBTC and only executes. Every swap is checked against the Chainlink price read directly on Base, with a 1% slippage limit and a 2-hour staleness limit. Each action emits `Explained(round, action, multiplier, distanceBps)`, so every decision can be read back in plain terms: *"bought 2x because BTC closed 20% below its 200-day average."*
 
-**MarketMood** (Base) is a public good. Once a day the brain writes BTC's distance from its 200-day average, the trend state and the coming week's multiplier. Any contract can read it, for example to tighten lending limits when `inFear(2000)` is true.
+**MarketMood** (Base) is meant as a public good: once a day the brain writes BTC's distance from its 200-day average, the trend state and the coming week's multiplier, so any contract can read it, for example to tighten lending limits when `inFear(2000)` is true. **Known issue: these daily updates do not land** (see [Limits](#limits)). The same state is public on Reactive, where the brain computes it, and the dashboard reads it from there.
 
 ---
 
@@ -155,10 +155,10 @@ flowchart LR
 
 | | Per | Notes |
 |---|---|---|
-| Price reactions | ~0.012 to 0.016 REACT | about 48 a day |
+| Price reactions | ~0.016 REACT | hundreds a day: Base now makes a block every 0.2 s and the Chainlink BTC/USD feed updated 76 times in two hours on a volatile day (we first estimated 48 a day) |
 | Cron ticks | ~0.014 REACT | about 11 a day, billed whether or not anything happens |
-| Total on Reactive | ~0.9 REACT a day | live mainnet fee parameters (Reactive MCP `estimate_cost`) |
-| Base callbacks | fractions of a cent of ETH | one weekly action, one daily mood update |
+| Total on Reactive | **about 3.5 REACT a day, measured** | 104 REACT on Nov 26 to 83 on Dec 2; up to about 10 on volatile days. The first estimate was 0.9 |
+| Base callbacks | fractions of a cent of ETH | one weekly action |
 | Swap cost | ~0.05% pool fee | a forked-mainnet round trip measured about 0.10% |
 
 ---
@@ -217,6 +217,7 @@ From the cron tick to the brain knowing the trade landed: three Reactive blocks.
 
 ## Limits
 
+- **Known issue: the daily MarketMood update never lands on Base.** The brain requests that callback with a 200,000 gas limit; Reactive's callback proxy on Base keeps about 130,000 of it for its own accounting, so about 42,000 reaches `MarketMood.setMood`, which needs about 210,000. Each daily request is made on Reactive, but with that little gas the update cannot run, and `MarketMood.latest()` is still empty. The weekly buy uses a 600,000 limit and works (round 1 bought on Base 2 seconds after the decision on Reactive). The limit is a constant in the deployed brain, so fixing it means redeploying the brain; we are not doing that during judging. v2 fixes it at the root: gas limits are configurable with floors, and every test delivers callbacks with the proxy's overhead removed. Found with our [proof-of-execution explorer](https://ballast-dca.github.io/ballast/explorer.html), which pairs every decision on Reactive with its execution on Base.
 - **Seeded indicators.** EMA200 needs 200 days of history, so the brain starts from values computed off-chain from Coinbase candles, then advances on-chain from Chainlink.
 - **On-chain ATR is approximate.** Daily high and low come from Chainlink updates (deviation and heartbeat), not every trade.
 - **Cron bills every tick.** A weekly plan pays for about 77 ticks to act once. Cheap at current prices, but budget it.
