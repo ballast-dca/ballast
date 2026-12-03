@@ -38,6 +38,7 @@ contract VaultHub is AbstractCallback {
     error NotBrain(uint32 assetId_, address rc_);
     error NotVaultOwner(uint256 vaultId_, address caller_);
     error NotSelf(address caller_);
+    error NeedsCap();
     error NotPool(address caller_);
     error BadAsset(uint32 assetId_);
     error BadPlan();
@@ -57,6 +58,8 @@ contract VaultHub is AbstractCallback {
     event VaultCreated(uint256 indexed vaultId_, address indexed owner_, uint32 indexed assetId_, uint256 amount_,
         uint64 interval_, uint8 mode_);
     event PlanUpdated(uint256 indexed vaultId_);
+    event TopUpSet(uint256 indexed vaultId_, bool on_);
+    event ToppedUp(uint256 indexed vaultId_, uint256 usdc_);
     event Deposited(uint256 indexed vaultId_, address indexed from_, uint256 usdc_);
     event Withdrawn(uint256 indexed vaultId_, address indexed to_, uint256 usdc_, uint256 asset_);
     event PayoutRequested(uint256 indexed vaultId_, address indexed payout_, uint256 readyAt_);
@@ -118,6 +121,7 @@ contract VaultHub is AbstractCallback {
         uint64 interval;           // slot 1
         uint64 nextDue;
         uint64 windowStart;
+        bool topUp;                //         pull a shortfall from the owner's wallet at buy time (needs a cap)
         uint128 amount;            // slot 2, USDC (6 decimals) per period, before the dial
         uint128 monthlyCap;        //         USDC per 30 days, 0 = none
         uint128 spentInWindow;     // slot 3
@@ -274,6 +278,15 @@ contract VaultHub is AbstractCallback {
         _checkPlan(plan_);
         _setPlan(vaults[id_], plan_);
         emit PlanUpdated(id_);
+    }
+
+    /// @notice Automatic top-ups: when the vault is short at buy time, the hub pulls the shortfall from the
+    /// owner's wallet, within the owner's USDC allowance to the hub and the vault's monthly cap (required).
+    /// A pull that fails (allowance revoked, wallet empty) only skips this vault's buy.
+    function setTopUp(uint256 id_, bool on_) external onlyVaultOwner(id_) {
+        if (on_ && vaults[id_].monthlyCap == 0) revert NeedsCap();
+        vaults[id_].topUp = on_;
+        emit TopUpSet(id_, on_);
     }
 
     function setVaultPaused(uint256 id_, bool paused_) external onlyVaultOwner(id_) {
@@ -550,8 +563,8 @@ contract VaultHub is AbstractCallback {
         returns (uint256 net, uint256 mult, uint256 fee)
     {
         Vault storage v = vaults[id_];
-        // An empty vault is skipped without writing anything; it stays due and buys once it is topped up.
-        if (v.usdc < MIN_BUY || v.paused || block.timestamp < v.nextDue) return (0, 0, 0);
+        // An empty vault without top-ups is skipped without writing anything; it stays due and buys once funded.
+        if ((v.usdc < MIN_BUY && !v.topUp) || v.paused || block.timestamp < v.nextDue) return (0, 0, 0);
         // Schedule the next period first: a missed period is not bought twice.
         uint256 due = uint256(v.nextDue) + v.interval;
         if (due <= block.timestamp) due = block.timestamp + v.interval;
@@ -570,6 +583,8 @@ contract VaultHub is AbstractCallback {
             uint256 room = v.monthlyCap > v.spentInWindow ? v.monthlyCap - v.spentInWindow : 0;
             if (want > room) want = room;
         }
+        // The cap applies before the top-up, so a pull is never larger than what the plan may spend.
+        if (want > v.usdc && v.topUp && v.monthlyCap > 0) _pull(id_, v, want - v.usdc);
         if (want > v.usdc) want = v.usdc;
         if (want < MIN_BUY) return (0, 0, 0);
         v.usdc -= uint128(want);
@@ -599,6 +614,15 @@ contract VaultHub is AbstractCallback {
         if (!IERC20V2(usdc).transferFrom(msg.sender, address(this), amount_)) revert TransferFailed();
         vaults[id_].usdc += uint128(amount_);
         emit Deposited(id_, msg.sender, amount_);
+    }
+
+    /// @dev Pull a vault's shortfall from its owner. Never reverts: a failed pull leaves the vault as it was.
+    function _pull(uint256 id_, Vault storage v_, uint256 need_) internal {
+        (bool ok, bytes memory ret) =
+            usdc.call(abi.encodeCall(IERC20V2.transferFrom, (v_.owner, address(this), need_)));
+        if (!ok || (ret.length != 0 && (ret.length < 32 || !abi.decode(ret, (bool))))) return;
+        v_.usdc += uint128(need_);
+        emit ToppedUp(id_, need_);
     }
 
     function _send(address token_, address to_, uint256 amount_) internal {

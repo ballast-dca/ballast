@@ -14,6 +14,8 @@ refill themselves, nothing sells yet, one asset on one chain, no external audit,
 
 1. Automatic top-ups: a vault pulls USDC from its owner's wallet each period, within the owner's allowance and the
    vault's monthly cap. A failed pull skips the period instead of reverting the batch.
+   **Built Dec 3, 2026** (`setTopUp`, 6 tests in `test/v2/TopUp.t.sol`): pulls exactly the shortfall at buy time,
+   requires a monthly cap, a revoked allowance skips only that vault, about 500 gas per vault when unused.
 2. Due-time index, so rounds only touch due vaults (removes the remaining spam and gas cost).
 3. Oracle-derived price limit on every swap, with partial-fill accounting.
 4. Exits: trend exit (v1's Shield, pooled) and an optional take-profit (the dial in reverse).
