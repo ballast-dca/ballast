@@ -5,9 +5,9 @@ import { Test, Vm } from "forge-std/Test.sol";
 import { IReactive } from "@reactive/src/interfaces/IReactive.sol";
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { ISystemContract } from "@reactive/src/interfaces/ISystemContract.sol";
-import { VaultHub } from "../../src/v2/VaultHub.sol";
+import { PlanHub } from "../../src/v2/PlanHub.sol";
 import { BallastBrainV2 } from "../../src/v2/BallastBrainV2.sol";
-import { MockToken, MockOracle, MockPool } from "./VaultHub.t.sol";
+import { MockToken, MockOracle, MockPool } from "./Mocks.sol";
 
 /// Stands in for the Reactive system contract: records subscriptions and queues callback requests.
 contract QueueSystem {
@@ -51,7 +51,8 @@ contract QueueSystem {
     }
 }
 
-/// The full Reactive loop, on one chain: brain -> callback proxy -> VaultHub -> hub events -> brain.
+/// The full Reactive loop, on one chain: brain -> callback proxy -> PlanHub -> hub events -> brain.
+/// Users keep their USDC in their own wallets; bought cbBTC lands in their wallets in the same batch.
 contract LoopTest is Test {
     address constant SYSTEM = 0x8888888888888888888888888888888888888888;
     address constant CRON = 0x0000000000000000000000000000000000fffFfF;
@@ -72,7 +73,7 @@ contract LoopTest is Test {
     MockOracle ethOracle;
     MockPool pool;
     MockPool ethPool;
-    VaultHub hub;
+    PlanHub hub;
     BallastBrainV2 brain;
     uint32 btcId;
     uint32 ethId;
@@ -91,8 +92,8 @@ contract LoopTest is Test {
         ethOracle.set(int256(1_650e8), block.timestamp);
         pool = new MockPool(usdc, cbbtc, true, BTC);
         ethPool = new MockPool(weth, usdc, false, 1_650e8);
-        hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
-        hub.setCreateFee(0);                          // existing balance math; the fee has its own test
+        hub = new PlanHub(IPayable(payable(PROXY)), address(usdc));
+        hub.setCreateFee(0);                          // keeps wallet math round; the fee has its own test
 
         brain = new BallastBrainV2(BASE, address(0));    // default: prices come from the hub's round events
         btcId = hub.listAsset(address(cbbtc), address(pool), address(oracle), address(brain), 8, true, 100);
@@ -185,14 +186,28 @@ contract LoopTest is Test {
         _log(BASE, address(oracle), ANSWER, p_, abi.encode(block.timestamp));
     }
 
-    /// Opens a vault as a user would; the VaultCreated log reaches the brain like any other hub event.
+    function _user(uint256 id_) internal returns (address) {
+        return makeAddr(string(abi.encode(id_)));
+    }
+
+    /// USDC still in a plan owner's wallet, and the cbBTC that arrived there.
+    function _cash(uint256 id_) internal returns (uint256) {
+        return usdc.balanceOf(_user(id_));
+    }
+
+    function _coins(uint256 id_) internal returns (uint256) {
+        return cbbtc.balanceOf(_user(id_));
+    }
+
+    /// Opens a plan as a user would: 100 USDC in the wallet, an allowance, no deposit. The PlanCreated log
+    /// reaches the brain like any other hub event.
     function _open(uint32 asset_, uint128 amount_) internal returns (uint256 id) {
-        address u = makeAddr(string(abi.encode(asset_, hub.vaultCount())));
+        address u = _user(hub.planCount() + 1);
         usdc.mint(u, 100e6);
         vm.startPrank(u);
-        usdc.approve(address(hub), 100e6);
+        usdc.approve(address(hub), type(uint256).max);
         vm.recordLogs();
-        id = hub.createVault(asset_, VaultHub.Plan(amount_, 7 days, 0, 1, 5, 300, 30), 100e6, address(0));
+        id = hub.createPlan(asset_, PlanHub.Plan(amount_, 7 days, 1_000e6, 1, 5, 300, 30), address(0));
         vm.stopPrank();
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i = 0; i < logs.length; i++) {
@@ -216,54 +231,56 @@ contract LoopTest is Test {
         (, address e,,,,) = system.subs(0);
         assertEq(e, CRON, "no feed subscription: prices come from the hub");
         (,,, uint256 t1,, uint256 t3) = system.subs(1);
-        assertEq(t3, btcId, "VaultCreated filtered by asset in topic3");
+        assertEq(t3, btcId, "PlanCreated filtered by asset in topic3");
         assertEq(t1, IGNORE);
         (,,, t1,,) = system.subs(2);
         assertEq(t1, btcId, "BatchDone filtered by asset in topic1");
     }
 
     function test_CronRoundWalksEveryBatchThroughEvents() public {
-        _openQuiet(100);                                    // batch size 40: three batches
+        _openQuiet(100);
         _cron();
-        assertEq(_pump(), 3, "one callback per batch, continued by BatchDone");
+        assertEq(_pump(), (100 + hub.batchSize() - 1) / hub.batchSize(), "one callback per batch, continued by BatchDone");
         assertFalse(brain.inProgress());
         for (uint256 id = 1; id <= 100; id++) {
-            // -20% from the average, perPct 5: 2x the 10 USDC base.
-            assertEq(hub.getVault(id).usdc, 80e6, "every vault bought once, at 2x");
-            assertGt(hub.getVault(id).asset, 0);
+            // -20% from the average, perPct 5: 2x the 10 USDC base, pulled from the wallet.
+            assertEq(_cash(id), 80e6, "every plan bought once, at 2x");
+            assertGt(_coins(id), 0, "cbBTC delivered to the wallet");
         }
+        assertEq(usdc.balanceOf(address(hub)), 0, "the hub holds no USDC");
+        assertEq(cbbtc.balanceOf(address(hub)), 0, "the hub holds no cbBTC");
         // Nothing is due again until next week: the next tick walks the list and buys nothing.
         vm.warp(block.timestamp + 3 hours);
         _cron();
         _pump();
-        assertEq(hub.getVault(1).usdc, 80e6);
+        assertEq(_cash(1), 80e6);
     }
 
-    function test_NewVaultIsServedFromTheEvent() public {
+    function test_NewPlanIsServedFromTheEvent() public {
         _openQuiet(50);
         _cron();
         _pump();
         vm.warp(block.timestamp + 1 hours);
         uint256 id = _open(btcId, 20e6);
-        assertEq(system.pending(), 1, "one fast callback from VaultCreated");
+        assertEq(system.pending(), 1, "one fast callback from PlanCreated");
         _pump();
-        assertEq(hub.getVault(id).usdc, 60e6, "first buy without waiting for a tick");
-        assertEq(hub.getVault(1).usdc, 80e6, "older vaults untouched");
+        assertEq(_cash(id), 60e6, "first buy without waiting for a tick");
+        assertEq(_cash(1), 80e6, "older plans untouched");
     }
 
     function test_FastLaneIsRateLimited() public {
         _open(btcId, 10e6);
         _open(btcId, 10e6);
-        assertEq(system.pending(), 1, "a second vault within fastGap waits for the batch or the tick");
+        assertEq(system.pending(), 1, "a second plan within fastGap waits for the batch or the tick");
         _pump();
-        assertEq(hub.getVault(1).usdc, 80e6);
-        assertEq(hub.getVault(2).usdc, 80e6, "the first fast batch covered both");
+        assertEq(_cash(1), 80e6);
+        assertEq(_cash(2), 80e6, "the first fast batch covered both");
     }
 
     function test_OtherAssetsEventsAreIgnored() public {
         _open(ethId, 10e6);
         assertEq(system.pending(), 0);
-        assertEq(brain.knownVaults(), 0);
+        assertEq(brain.knownPlans(), 0);
     }
 
     function test_FailedSwapEndsTheRoundAndTheNextTickRetries() public {
@@ -272,19 +289,19 @@ contract LoopTest is Test {
         _cron();
         _pump();
         assertFalse(brain.inProgress(), "Skipped ends the round");
-        assertEq(hub.getVault(1).usdc, 100e6, "nothing charged");
+        assertEq(_cash(1), 100e6, "nothing charged");
         pool.set(BTC, 0, false);
         vm.warp(block.timestamp + 2 hours);
         _cron();
         _pump();
-        assertEq(hub.getVault(1).usdc, 80e6, "retried on the next tick");
+        assertEq(_cash(1), 80e6, "retried on the next tick");
     }
 
     function test_PriceJumpBetweenRoundsTripsTheBreaker() public {
         _openQuiet(2);
         _tick(BTC);
         assertEq(brain.lastPrice(), BTC, "sampled from BatchDone");
-        assertEq(hub.getVault(1).usdc, 80e6);
+        assertEq(_cash(1), 80e6);
 
         // Next tick the feed reads 20% lower. That round still buys (the swap is checked against the feed), its
         // BatchDone carries the new price, and the brain trips the breaker in one callback.
@@ -295,9 +312,9 @@ contract LoopTest is Test {
         assertTrue(breaker, "asset stopped");
 
         vm.warp(block.timestamp + 7 days);
-        uint256 before = hub.getVault(1).usdc;
+        uint256 before = _cash(1);
         _tick((BTC * 60) / 100);
-        assertEq(hub.getVault(1).usdc, before, "no buys while the breaker stands");
+        assertEq(_cash(1), before, "no buys while the breaker stands");
         assertFalse(brain.inProgress(), "Skipped ends the round");
         assertEq(brain.lastPrice(), (BTC * 60) / 100, "Skipped still carries the price");
         assertEq(system.pending(), 0, "no repeat trips while it stands");
@@ -342,7 +359,7 @@ contract LoopTest is Test {
         _pump();
         assertFalse(brain.inProgress(), "Skipped arrived with a zero price and ended the round");
         assertEq(brain.lastPrice(), BTC, "a zero sample is ignored");
-        assertEq(hub.getVault(1).usdc, 100e6, "nothing charged");
+        assertEq(_cash(1), 100e6, "nothing charged");
     }
 
     function test_LostCallbackIsAbandonedAfterStall() public {
@@ -357,7 +374,7 @@ contract LoopTest is Test {
         _cron();
         assertEq(system.pending(), 1, "a fresh round after the stall");
         _pump();
-        assertEq(hub.getVault(1).usdc, 80e6);
+        assertEq(_cash(1), 80e6);
     }
 
     function test_DailyCloseMovesTheDial() public {
@@ -386,7 +403,7 @@ contract LoopTest is Test {
         vm.warp(block.timestamp + 7 days);
         _cron();
         _pump();
-        assertEq(hub.getVault(1).usdc, 60e6, "round 1 of the new brain ran");
+        assertEq(_cash(1), 60e6, "round 1 of the new brain ran");
     }
 
     function test_OnlyTheSystemCanReact() public {

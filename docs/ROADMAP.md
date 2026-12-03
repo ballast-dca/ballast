@@ -12,6 +12,9 @@ refill themselves, nothing sells yet, one asset on one chain, no external audit,
 
 ## Phase 1: v2 safe enough for real money (about 6 to 10 weeks)
 
+0. **No custody (built Dec 3, 2026, `PlanHub`):** Ballast holds no user funds. Each buy is pulled from the owner's
+   wallet at buy time and the asset is paid straight back, in one atomic batch; the hub ends every batch empty.
+   This replaces vault deposits and makes the automatic top-ups below the only funding path.
 1. Automatic top-ups: a vault pulls USDC from its owner's wallet each period, within the owner's allowance and the
    vault's monthly cap. A failed pull skips the period instead of reverting the batch.
    **Built Dec 3, 2026** (`setTopUp`, 6 tests in `test/v2/TopUp.t.sol`): pulls exactly the shortfall at buy time,

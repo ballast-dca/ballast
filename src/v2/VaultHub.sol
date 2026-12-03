@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
+// SUPERSEDED by PlanHub.sol (Dec 3, 2026): Ballast no longer holds user funds. This custodial version is kept
+// because it is the hub deployed on Base Sepolia on Dec 3, 2026 (0xb87d5B69ad36e0E2Bd60b92EeeEd835216473d36). Do not
+// deploy it again.
+//
 // Ballast v2 callback contract: deploy on Base (8453).
 // Every plan is a vault account in this hub with its own USDC and asset balances (no shares).
 // Each listed asset has its own brain on Reactive. A brain's callback executes a batch: every due

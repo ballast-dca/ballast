@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Ballast v2 end to end on testnets: BallastBrainV2 on Reactive Lasna, VaultHub on Base Sepolia with test
+# Ballast v2 end to end on testnets: BallastBrainV2 on Reactive Lasna, PlanHub on Base Sepolia with test
 # tokens, an oracle-priced test pool and the live Chainlink BTC/USD feed on Base Sepolia.
 #   ACCOUNT=steady bash script/v2/deploy_testnet.sh
 # Needs about 1.7 lREACT on Lasna (0.017 ETH via the Reactive faucet) and 0.002 Base Sepolia ETH in ACCOUNT.
-# Writes script/v2/testnet.env.
+# Writes script/v2/testnet-planhub.env (the custodial VaultHub deployment of Dec 3 stays in testnet.env).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$PATH:$HOME/.foundry/bin"
-export FOUNDRY_PROFILE=v2                               # optimizer on: VaultHub must fit the 24 KB limit
+export FOUNDRY_PROFILE=v2                               # optimizer on: the hub must fit the 24 KB limit
 
 ACCOUNT=${ACCOUNT:-steady}
 SIGN=(--account "$ACCOUNT" --password-file "$HOME/.foundry/$ACCOUNT.pass")
@@ -36,8 +36,8 @@ echo "BallastBrainV2 (Lasna): $BRAIN"
 USDC=$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test USDC" tUSDC 6)
 TBTC=$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test BTC" tBTC 8)
 POOL=$(base script/v2/TestnetMocks.sol:OraclePool --constructor-args "$USDC" "$TBTC" true $FEED)
-HUB=$(base src/v2/VaultHub.sol:VaultHub --constructor-args $PROXY "$USDC")
-echo "tUSDC $USDC  tBTC $TBTC  pool $POOL  VaultHub $HUB (Base Sepolia)"
+HUB=$(base src/v2/PlanHub.sol:PlanHub --constructor-args $PROXY "$USDC")
+echo "tUSDC $USDC  tBTC $TBTC  pool $POOL  PlanHub $HUB (Base Sepolia)"
 
 cast send "$HUB" "listAsset(address,address,address,address,uint8,bool,uint16)" \
   "$TBTC" "$POOL" $FEED "$BRAIN" 8 true 100 --rpc-url "$BASE_RPC" "${SIGN[@]}" > /dev/null
@@ -50,12 +50,12 @@ cast send "$BRAIN" "seed(uint256,uint256,uint256,uint256,uint256)" $SEED \
   --rpc-url "$LASNA_RPC" "${SIGN[@]}" > /dev/null
 cast send $SYSTEM "depositTo(address)" "$BRAIN" --value "$BRAIN_RESERVE" --rpc-url "$LASNA_RPC" "${SIGN[@]}" > /dev/null
 
-cat > script/v2/testnet.env <<EOF
+cat > "${OUT_ENV:-script/v2/testnet-planhub.env}" <<EOF
 BRAIN=$BRAIN
 HUB=$HUB
 TUSDC=$USDC
 TBTC=$TBTC
 POOL=$POOL
 EOF
-echo "linked, seeded, funded; saved script/v2/testnet.env"
-echo "Open a vault: bash script/v2/open_vault_testnet.sh   (mints test USDC, approves, creates; the brain buys within seconds)"
+echo "linked, seeded, funded; saved ${OUT_ENV:-script/v2/testnet-planhub.env}"
+echo "Open a plan: bash script/v2/open_plan_testnet.sh   (mints test USDC, approves, creates; the brain buys within seconds)"

@@ -2,6 +2,25 @@
 
 Status: in development on the `v2` branch. Nothing here is deployed or audited.
 
+## Ballast holds no user funds (Dec 3, 2026)
+
+v2's hub is now `PlanHub` (`src/v2/PlanHub.sol`). A plan is a set of rules, not an account: the owner's USDC stays
+in the owner's wallet. When plans are due, one atomic batch sizes each plan with its own dial and monthly cap, pulls
+exactly that buy from each owner's wallet (within the owner's allowance), swaps the total once (Chainlink and
+sequencer guards), sends each plan's share of the asset straight to its payout address and the fees straight to
+the treasury. If anything fails, every pull reverts with it: nothing is taken. Between transactions the hub's
+token balances are zero; tests assert it after every batch, including a fuzz test and the live-pool fork tests.
+
+- What a bug or a bad brain can still do: mis-size a buy inside a plan's own dial maximum and monthly cap, paid
+  from the owner's wallet up to the allowance the owner granted. A monthly cap is required on every plan.
+- What it cannot do: take funds that are not in flight. There are no deposits and no withdrawals to attack.
+- A failed pull (allowance revoked, wallet empty) skips only that plan's period (`Unfunded`), never the batch.
+- Gas: about 112k per plan on the live Base pools (pull, sizing, share of the swap, payout); batches are capped at
+  15 plans (1.69M gas measured), under the ~1.87M a 2M callback leaves after the proxy.
+- The custodial `VaultHub` described in parts of this document is superseded. It remains only because it is the
+  hub deployed on Base Sepolia on Dec 3, 2026; where the text below talks about vault balances, deposits or
+  withdrawals, read it as history.
+
 ## Goals
 
 1. Anyone opens a personal plan in one transaction on Base, with no Reactive wallet and no REACT.

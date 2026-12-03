@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
-// BallastBrainV2: one reactive contract per asset, serving every vault of that asset in VaultHub on Base.
+// BallastBrainV2: one reactive contract per asset, serving every plan of that asset in PlanHub on Base.
 //
 // It reads four streams and only ever sends two kinds of callback, both to the hub and both confined to
 // its own asset by the hub's onlyBrain check:
 //
-//   1. Market state from price samples: every VaultHub round event carries the asset's Chainlink price, read
+//   1. Market state from price samples: every PlanHub round event carries the asset's Chainlink price, read
 //      through the feed's proxy on Base. From those samples the brain keeps daily closes, EMA20/50/200, the
 //      distance from the 200-day average and the trend. One market state, computed once for everyone.
 //      A sample that jumps further than `jumpBps` from the last one trips the asset's breaker.
@@ -14,12 +14,12 @@ pragma solidity ^0.8.29;
 //      reaction per feed update (hundreds a day on volatile days) and must be repointed when Chainlink swaps the
 //      aggregator behind the proxy, so it is off by default.
 //   2. Cron10000 -> a round: execute(round, cursor 0) with the round's distance and trend snapshotted.
-//   3. VaultHub BatchDone(asset) -> while `more`, the next batch at `nextCursor`. No keeper, no queue.
-//      VaultHub Skipped(asset) -> the round ends; every vault is still due and the next tick retries.
-//   4. VaultHub VaultCreated(asset) -> a fast round from the new vault's position, so its first buy
+//   3. PlanHub BatchDone(asset) -> while `more`, the next batch at `nextCursor`. No keeper, no queue.
+//      PlanHub Skipped(asset) -> the round ends; every plan is still due and the next tick retries.
+//   4. PlanHub PlanCreated(asset) -> a fast round from the new plan's position, so its first buy
 //      follows the event in seconds instead of waiting for the next tick.
 //
-// The brain never holds or sizes anyone's money. Each vault's dial, cap and cadence are applied on Base;
+// The brain never holds or sizes anyone's money. Each plan's dial, cap and cadence are applied on Base;
 // the brain only says "now", "how far from the average" and "trend up or down".
 
 import { ISystemContract } from "@reactive/src/interfaces/ISystemContract.sol";
@@ -44,11 +44,11 @@ contract BallastBrainV2 is AbstractReactive {
     address private constant CRON_EMITTER = 0x0000000000000000000000000000000000fffFfF;
     uint256 private constant DAY = 86400;
     uint256 private constant MAX_FILL = 14;    // keeps a catch-up well under the 900k reaction gas cap
-    uint8 private constant DUPLICATE = 1;     // VaultHub skip reason that does not end a round
+    uint8 private constant DUPLICATE = 1;     // PlanHub skip reason that does not end a round
 
     address private immutable _owner;
     uint256 private immutable _chainId;       // Base
-    uint256 private immutable _vaultCreated;
+    uint256 private immutable _planCreated;
     uint256 private immutable _batchDone;
     uint256 private immutable _skipped;
     uint256 private immutable _breakerReset;
@@ -58,11 +58,11 @@ contract BallastBrainV2 is AbstractReactive {
     address public feed;                      // optional: Chainlink aggregator on Base (not the proxy), or zero
 
     // Settings (owner).
-    uint64 public execGasLimit = 2_000_000;   // a 40-vault batch measured 1.40M gas on the live Base pools
+    uint64 public execGasLimit = 2_000_000;   // a full batch must fit; measure on the live pools
     uint64 public tripGasLimit = 300_000;     // the Base proxy keeps ~130k of every limit; tripBreaker uses ~15k
     uint256 public roundGap;                  // minimum seconds between scheduled rounds; 0 = every tick
     uint256 public stallAfter = 6 hours;      // a round with no answer from the hub for this long is abandoned
-    uint256 public fastGap = 60;              // minimum seconds between fast rounds for new vaults
+    uint256 public fastGap = 60;              // minimum seconds between fast rounds for new plans
     uint256 public jumpBps = 1500;            // one feed update moving 15% trips the breaker
 
     // Market state, in feed units (8 decimals).
@@ -86,7 +86,7 @@ contract BallastBrainV2 is AbstractReactive {
     int256 public roundDistance;
     bool public roundUp;
     uint256 public lastFastAt;
-    uint256 public knownVaults;               // vaults of this asset seen, so a new one's index is known
+    uint256 public knownPlans;               // plans of this asset seen, so a new one's index is known
     bool public breakerRequested;             // set on a trip, cleared when the hub reports the reset
 
     // `payable` so the contract can be funded at deployment.
@@ -95,7 +95,7 @@ contract BallastBrainV2 is AbstractReactive {
         _owner = msg.sender;
         _chainId = chainId_;
         feed = feed_;
-        _vaultCreated = uint256(keccak256("VaultCreated(uint256,address,uint32,uint256,uint64,uint8)"));
+        _planCreated = uint256(keccak256("PlanCreated(uint256,address,uint32,uint256,uint64,uint8)"));
         _batchDone = uint256(keccak256("BatchDone(uint32,uint256,uint256,bool,uint256,uint256)"));
         _skipped = uint256(keccak256("Skipped(uint32,uint256,uint256,uint8,uint256,uint256)"));
         _breakerReset = uint256(keccak256("BreakerReset(uint32)"));
@@ -109,17 +109,17 @@ contract BallastBrainV2 is AbstractReactive {
 
     // ---------------------------------------------------------------- owner
 
-    /// @notice Point the brain at its hub and asset, once. `knownVaults_` is the asset's vault count at
+    /// @notice Point the brain at its hub and asset, once. `knownPlans_` is the asset's plan count at
     /// wiring time (0 for a new asset). If it is off, a fast round only starts at the wrong position; the
     /// next scheduled round still serves everyone.
-    function wire(address hub_, uint32 assetId_, uint256 knownVaults_) external onlyOwner {
+    function wire(address hub_, uint32 assetId_, uint256 knownPlans_) external onlyOwner {
         if (hub != address(0)) revert AlreadyWired();
         hub = hub_;
         assetId = assetId_;
-        knownVaults = knownVaults_;
+        knownPlans = knownPlans_;
         uint256 a = uint256(assetId_);
-        // VaultCreated carries the asset in topic3; BatchDone, Skipped and BreakerReset in topic1.
-        SYSTEM.subscribe(_chainId, hub_, _vaultCreated, REACTIVE_IGNORE, REACTIVE_IGNORE, a);
+        // PlanCreated carries the asset in topic3; BatchDone, Skipped and BreakerReset in topic1.
+        SYSTEM.subscribe(_chainId, hub_, _planCreated, REACTIVE_IGNORE, REACTIVE_IGNORE, a);
         SYSTEM.subscribe(_chainId, hub_, _batchDone, a, REACTIVE_IGNORE, REACTIVE_IGNORE);
         SYSTEM.subscribe(_chainId, hub_, _skipped, a, REACTIVE_IGNORE, REACTIVE_IGNORE);
         SYSTEM.subscribe(_chainId, hub_, _breakerReset, a, REACTIVE_IGNORE, REACTIVE_IGNORE);
@@ -268,7 +268,7 @@ contract BallastBrainV2 is AbstractReactive {
     function _onHub(LogRecord calldata log_) internal {
         uint256 t = log_.topic0;
         // The subscriptions already filter by asset; checking again costs nothing and survives a wiring mistake.
-        uint256 asset = t == _vaultCreated ? log_.topic3 : log_.topic1;
+        uint256 asset = t == _planCreated ? log_.topic3 : log_.topic1;
         if (asset != uint256(assetId)) return;
         if (t == _batchDone) {
             (uint256 next, bool more, uint256 price, uint256 at) =
@@ -288,12 +288,12 @@ contract BallastBrainV2 is AbstractReactive {
             _sample(price, at);
             if (!inProgress || log_.topic2 != mainRound) return;
             if (reason == DUPLICATE) return;
-            // Paused, breaker or a failed swap: nothing was charged, every vault stays due.
+            // Paused, breaker or a failed swap: nothing was charged, every plan stays due.
             inProgress = false;
             emit RoundEnded(mainRound, false);
-        } else if (t == _vaultCreated) {
-            uint256 index = knownVaults;
-            knownVaults = index + 1;
+        } else if (t == _planCreated) {
+            uint256 index = knownPlans;
+            knownPlans = index + 1;
             if (lastFastAt != 0 && block.timestamp < lastFastAt + fastGap) return;   // the next tick serves it
             lastFastAt = block.timestamp;
             round++;

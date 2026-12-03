@@ -3,33 +3,33 @@ pragma solidity ^0.8.29;
 
 import { Test } from "forge-std/Test.sol";
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
-import { VaultHub } from "../../src/v2/VaultHub.sol";
+import { PlanHub } from "../../src/v2/PlanHub.sol";
 import { AdminTimelock } from "../../src/v2/AdminTimelock.sol";
-import { MockToken } from "./VaultHub.t.sol";
+import { MockToken } from "./Mocks.sol";
 
-/// VaultHub governed by AdminTimelock: admin changes are public and delayed, the guardian stays instant.
+/// PlanHub governed by AdminTimelock: admin changes are public and delayed, the guardian stays instant.
 contract AdminTimelockTest is Test {
     address constant PROXY = address(0x9A0);
     address safe = makeAddr("safe");          // the proposer: a multisig in production
     address guard = makeAddr("guardian");
     MockToken usdc;
-    VaultHub hub;
+    PlanHub hub;
     AdminTimelock tl;
 
     function setUp() public {
         vm.warp(1_800_000_000);
         usdc = new MockToken(6);
-        hub = new VaultHub(IPayable(payable(PROXY)), address(usdc));
+        hub = new PlanHub(IPayable(payable(PROXY)), address(usdc));
         tl = new AdminTimelock(safe, guard, 48 hours);
         hub.setRoles(address(tl), guard);       // the deployer hands over; from here admin is the timelock
     }
 
     function _fee(uint16 bps_) internal pure returns (bytes memory) {
-        return abi.encodeCall(VaultHub.setFeeBps, (bps_));
+        return abi.encodeCall(PlanHub.setFeeBps, (bps_));
     }
 
     function test_DeployerLosesAdmin() public {
-        vm.expectRevert(abi.encodeWithSelector(VaultHub.NotAdmin.selector, address(this)));
+        vm.expectRevert(abi.encodeWithSelector(PlanHub.NotAdmin.selector, address(this)));
         hub.setFeeBps(20);
     }
 
