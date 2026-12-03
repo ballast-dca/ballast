@@ -72,12 +72,13 @@
   </div>
   <div id="loops"></div>
 
-  <h2>v2 on testnet: a vault opens, Reactive buys</h2>
-  <p class="s" style="margin:-4px 0 12px">One shared brain on Reactive Lasna serves every vault in a hub on Base Sepolia.
-    Opening a vault is the trigger: no keeper, no waiting for the next tick. Testnet only, not audited.
-    <a href="plan.html">Open your own vault</a>.</p>
+  <h2>v2 on testnet: a plan opens, Reactive buys, the hub holds nothing</h2>
+  <p class="s" style="margin:-4px 0 12px">One shared brain on Reactive Lasna serves every plan in a hub on Base Sepolia.
+    Opening a plan is the trigger: no keeper, no waiting for the next tick. Each buy is pulled from the owner's wallet
+    and the BTC goes straight back to it in the same transaction; the hub holds no funds. Testnet only, not audited.
+    <a href="plan.html">Open your own plan</a>.</p>
   <div class="grid" style="margin-bottom:12px">
-    <div class="card"><div class="k">Vaults opened</div><div class="v" id="v2n">...</div><div class="s" id="v2served"></div></div>
+    <div class="card"><div class="k">Plans opened</div><div class="v" id="v2n">...</div><div class="s" id="v2served"></div></div>
     <div class="card"><div class="k">Open to first buy</div><div class="v" id="v2lat">...</div><div class="s">median, across chains</div></div>
     <div class="card"><div class="k">Batches run</div><div class="v" id="v2rounds">...</div><div class="s">each one a Reactive callback</div></div>
   </div>
@@ -298,9 +299,9 @@ main().catch((e) => { $("status").textContent = "Could not read the chains right
 
 const V2 = {
   rpc: "https://base-sepolia-rpc.publicnode.com", scan: "https://sepolia.basescan.org/tx/",
-  hub: "0xb87d5B69ad36e0E2Bd60b92EeeEd835216473d36", brain: "0x6A72B29fb883c68dAaf4b22E576F2664b47401a3",
-  from: 66720000, span: 50000,                      // deployment block; the RPC's getLogs range limit
-  created: "0xfc0cab54bcc0986b3ddb4f916bed9c5802be63f7872257786fbb4201e1f3dd70",
+  hub: "0x7Bc7FBb393C6fcFa4f09C8Defd8215ac643276fC", brain: "0x1F013aED0ad6069aE1340Df39c95EC1d34B7A205",   // PlanHub; brain on Lasna
+  from: 66955000, span: 50000,                      // deployment block; the RPC's getLogs range limit
+  created: "0x411eba6b7f3a9a6773b793e54c677de95852e4b8354ff4d87ca74796b1484b6d",   // PlanCreated
   bought: "0x900fb43860ce8d633d6c10277e6c7695e27e5c418efd7d747d6953964fd01c1f",
   batch: "0x6d4d3f0e3d7c253c0382195f4c0030cffdfbe002fb68aa6ef93acff1290f9012",
 };
@@ -327,16 +328,16 @@ async function v2main() {
       toBlock: "0x" + to.toString(16), topics: [[V2.created, V2.bought, V2.batch]] }]));
     $("v2status").textContent = `Reading Base Sepolia... ${Math.round(((to - V2.from) / Math.max(1, head - V2.from)) * 100)}%`;
   }
-  const vaults = {};
+  const plans = {};
   let batches = 0;
   for (const l of logs) {
     if (l.topics[0] === V2.batch) { batches++; continue; }
     const id = BigInt(l.topics[1]).toString();
-    vaults[id] = vaults[id] || { id };
-    if (l.topics[0] === V2.created && !vaults[id].open) vaults[id].open = l;
-    if (l.topics[0] === V2.bought && !vaults[id].first) vaults[id].first = l;
+    plans[id] = plans[id] || { id };
+    if (l.topics[0] === V2.created && !plans[id].open) plans[id].open = l;
+    if (l.topics[0] === V2.bought && !plans[id].first) plans[id].first = l;
   }
-  const list = Object.values(vaults).filter((v) => v.open).sort((x, y) => Number(y.id) - Number(x.id));
+  const list = Object.values(plans).filter((v) => v.open).sort((x, y) => Number(y.id) - Number(x.id));
   const times = {};
   const at = async (n) => (times[n] = times[n] || Number((await v2rpc("eth_getBlockByNumber", [n, false])).timestamp));
   for (const v of list) {
@@ -355,17 +356,17 @@ async function v2main() {
     const d = v.first ? v.first.data : null;
     const usd = d ? Number(BigInt("0x" + d.slice(2, 66))) / 1e6 : 0, btc = d ? Number(BigInt("0x" + d.slice(66, 130))) / 1e8 : 0;
     const mult = d ? Number(BigInt("0x" + d.slice(130, 194))) / 100 : 0;
-    return `<div class="loop"><div class="loop-head"><span class="loop-title">Vault ${v.id}</span><span class="when">${utc(v.t0)} . ${
+    return `<div class="loop"><div class="loop-head"><span class="loop-title">Plan ${v.id}</span><span class="when">${utc(v.t0)} . ${
       v.first ? `<span class="elapsed">${v.t1 - v.t0} s</span> open to first buy` : `<span class="elapsed">waiting for its first buy</span>`}</span></div>
       <div class="steps">
-        <div class="dot b"></div><div class="step"><span class="chain">Base Sepolia</span>Vault opened (VaultCreated). ${tx(v.open.transactionHash)}</div>
-        <div class="dot r"></div><div class="step"><span class="chain">Reactive Lasna</span>The brain sees the event and requests a buy for this vault.
+        <div class="dot b"></div><div class="step"><span class="chain">Base Sepolia</span>Plan opened (PlanCreated). ${tx(v.open.transactionHash)}</div>
+        <div class="dot r"></div><div class="step"><span class="chain">Reactive Lasna</span>The brain sees the event and requests a buy for this plan.
           <a href="https://lasna.reactscan.net/address/${V2.brain}">Brain's transactions</a></div>
         <div class="dot ${v.first ? "b" : "x"}"></div><div class="step"><span class="chain">Base Sepolia</span>${v.first
-          ? `First buy: ${usd.toFixed(2)} test USDC to ${btc.toFixed(8)} test BTC at ${mult.toFixed(2)}x. ${tx(v.first.transactionHash)}`
+          ? `First buy: ${usd.toFixed(2)} test USDC pulled from the owner's wallet, ${btc.toFixed(8)} test BTC sent back to it, at ${mult.toFixed(2)}x. ${tx(v.first.transactionHash)}`
           : "Not yet: it joins the next batch or round."}</div>
       </div></div>`;
-  }).join("") || `<p class="s">No vaults yet.</p>`;
+  }).join("") || `<p class="s">No plans yet.</p>`;
 }
 
 v2main().catch((e) => { $("v2status").textContent = "Could not read Base Sepolia right now: " + e.message + ". Reload to retry."; });

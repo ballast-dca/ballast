@@ -15,7 +15,7 @@ Ships take on ballast to stay steady in rough seas. Ballast does the same for a 
 | | Status | Check it |
 |---|---|---|
 | v1: weekly BTC buys | **Live on mainnet** (Reactive + Base) since Nov 27 | [dashboard](https://ballast-dca.github.io/ballast/) . [proof of execution](https://ballast-dca.github.io/ballast/explorer.html): every decision on Reactive paired with its swap on Base, read live . [first loop's 4 transactions](#the-first-live-loop-weekly-buy-at-195x-btc-19-below-its-200-day-average) |
-| v2: a vault for anyone | **Live on testnet** (Lasna + Base Sepolia), unaudited | [open your own vault](https://ballast-dca.github.io/ballast/plan.html) with free test USDC and watch the first buy land seconds later . [v2 loops in the explorer](https://ballast-dca.github.io/ballast/explorer.html) . [design and security review](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md) |
+| v2: a plan for anyone, no custody | **Live on testnet** (Lasna + Base Sepolia), unaudited. Your USDC stays in your wallet; each buy is pulled when due and the BTC comes straight back | [open your own plan](https://ballast-dca.github.io/ballast/plan.html) with free test USDC and watch the first buy land seconds later . [v2 loops in the explorer](https://ballast-dca.github.io/ballast/explorer.html) . [design and security review](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md) |
 | Known issue | v1's daily MarketMood update never lands (gas limit too low); the weekly loop is unaffected | [details](#limits) |
 
 Ballast is a weekly dollar-cost-averaging plan for BTC that runs entirely on-chain, with no server, no bot and no keys online. A reactive contract on [Reactive Network](https://reactive.network) watches the Chainlink BTC/USD feed on Base, computes the 200-day average and trend indicators on-chain, and tells an executor on Base how much to buy each week: more when BTC is cheap relative to its long-term average, less when it is overheated.
@@ -236,11 +236,12 @@ From the cron tick to the brain knowing the trade landed: three Reactive blocks.
 
 Today each plan is its own pair of contracts: one brain on Reactive and one executor on Base, owned by one person. That proves the mechanism, but it asks every user for two networks, REACT for fees, and a seeding step, and every brain pays to compute the same market data. The next version keeps everything that works and changes the shape.
 
-> **v2 is running on testnet (Dec 3, 2026).** One shared brain on Reactive Lasna serves every vault in a hub on Base Sepolia (test tokens, priced from the live Chainlink BTC/USD feed). Opening a vault is the trigger: the brain reacts to `VaultCreated` and the vault's first buy lands **2 seconds** after it opened, with no keeper and no wait for the next tick.
-> Vault opened on Base Sepolia [`0x882ea597...8cba`](https://sepolia.basescan.org/tx/0x882ea5974a3f62f39f974d3f39db65b5ed60046e6effd612894d56664a118cba) .
-> Brain reacts on Lasna, same second [`0x180f8853...d31a`](https://lasna.reactscan.net/tx/0x180f88535b8e7fe9560589eedf15d2c195a8c0804c4e003d043433530b88d31a) .
-> First buy, 2x the base at 20% under the 200-day average [`0xe89fd12d...2202`](https://sepolia.basescan.org/tx/0xe89fd12d59902719addef7a2a5057920e1833937c572628ebf6832af2a0c2202).
-> Code, tests, an internal adversarial review and the design: [`v2` branch](https://github.com/ballast-dca/ballast/tree/v2), [design doc](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md). Unaudited; testnet only.
+> **v2 is running on testnet (Dec 3, 2026), and Ballast never holds user funds.** A plan is a set of rules, not an account: your USDC stays in your wallet. One shared brain on Reactive Lasna serves every plan in a hub on Base Sepolia (test tokens, priced from the live Chainlink BTC/USD feed). When a buy is due, one atomic transaction pulls exactly that buy from each owner's wallet, swaps once, and sends the BTC straight back to each owner; the hub ends every batch holding nothing. Opening a plan is the trigger: the brain reacts to `PlanCreated` and the first buy lands **1 second** after the plan opened, with no keeper and no wait for the next tick.
+> Plan opened on Base Sepolia [`0x95f5140a...b9e4`](https://sepolia.basescan.org/tx/0x95f5140a2ec08e1442eca92396dfcbc3982a8ab8ace9a5b7fb4c2a6c65c4b9e4) .
+> Brain reacts on Lasna [`0x65888674...0eef`](https://lasna.reactscan.net/tx/0x658886748bd8a890dcda89dd5cc9cc10406a08e0156d5aa106c06d912e090eef) .
+> First buy: 20 test USDC pulled from the wallet at 2x (BTC about 20% under its 200-day average), test BTC delivered back to the wallet, hub balance zero [`0x106bc70d...fb3b`](https://sepolia.basescan.org/tx/0x106bc70d61e09543c97ae3c781c2750b0d66e145371fa9a3837a3f028664fb3b).
+> The roadmap below was written at submission and speaks of personal "vaults" funded by deposits. The built v2 went further: a vault is now a plan that holds nothing, so Ballast never takes custody of user funds.
+> Code, tests (including a fuzz test that the hub always ends empty), an internal adversarial review and the design: [`v2` branch](https://github.com/ballast-dca/ballast/tree/v2), [design doc](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md). Unaudited; testnet only.
 
 ### 1. One shared brain per asset, many personal vaults
 
