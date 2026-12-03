@@ -10,6 +10,14 @@ Ships take on ballast to stay steady in rough seas. Ballast does the same for a 
 
 **Live dashboard:** https://ballast-dca.github.io/ballast/
 
+**Verify it in 2 minutes**
+
+| | Status | Check it |
+|---|---|---|
+| v1: weekly BTC buys | **Live on mainnet** (Reactive + Base) since Nov 27 | [dashboard](https://ballast-dca.github.io/ballast/) . [proof of execution](https://ballast-dca.github.io/ballast/explorer.html): every decision on Reactive paired with its swap on Base, read live . [first loop's 4 transactions](#the-first-live-loop-weekly-buy-at-195x-btc-19-below-its-200-day-average) |
+| v2: a vault for anyone | **Live on testnet** (Lasna + Base Sepolia), unaudited | [open your own vault](https://ballast-dca.github.io/ballast/plan.html) with free test USDC and watch the first buy land seconds later . [v2 loops in the explorer](https://ballast-dca.github.io/ballast/explorer.html) . [design and security review](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md) |
+| Known issue | v1's daily MarketMood update never lands (gas limit too low); the weekly loop is unaffected | [details](#limits) |
+
 Ballast is a weekly dollar-cost-averaging plan for BTC that runs entirely on-chain, with no server, no bot and no keys online. A reactive contract on [Reactive Network](https://reactive.network) watches the Chainlink BTC/USD feed on Base, computes the 200-day average and trend indicators on-chain, and tells an executor on Base how much to buy each week: more when BTC is cheap relative to its long-term average, less when it is overheated.
 
 > Ballast turns "be greedy when others are fearful" into a contract that cannot flinch.
@@ -227,6 +235,12 @@ From the cron tick to the brain knowing the trade landed: three Reactive blocks.
 ## Roadmap: Ballast for everyone
 
 Today each plan is its own pair of contracts: one brain on Reactive and one executor on Base, owned by one person. That proves the mechanism, but it asks every user for two networks, REACT for fees, and a seeding step, and every brain pays to compute the same market data. The next version keeps everything that works and changes the shape.
+
+> **v2 is running on testnet (Dec 3, 2026).** One shared brain on Reactive Lasna serves every vault in a hub on Base Sepolia (test tokens, priced from the live Chainlink BTC/USD feed). Opening a vault is the trigger: the brain reacts to `VaultCreated` and the vault's first buy lands **2 seconds** after it opened, with no keeper and no wait for the next tick.
+> Vault opened on Base Sepolia [`0x882ea597...8cba`](https://sepolia.basescan.org/tx/0x882ea5974a3f62f39f974d3f39db65b5ed60046e6effd612894d56664a118cba) .
+> Brain reacts on Lasna, same second [`0x180f8853...d31a`](https://lasna.reactscan.net/tx/0x180f88535b8e7fe9560589eedf15d2c195a8c0804c4e003d043433530b88d31a) .
+> First buy, 2x the base at 20% under the 200-day average [`0xe89fd12d...2202`](https://sepolia.basescan.org/tx/0xe89fd12d59902719addef7a2a5057920e1833937c572628ebf6832af2a0c2202).
+> Code, tests, an internal adversarial review and the design: [`v2` branch](https://github.com/ballast-dca/ballast/tree/v2), [design doc](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md). Unaudited; testnet only.
 
 ### 1. One shared brain per asset, many personal vaults
 
