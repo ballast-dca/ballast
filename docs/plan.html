@@ -63,9 +63,10 @@
   <p class="tag">Pick an asset, an amount and a rhythm, then tune how much extra weight Ballast adds when the market storms.
     The preview replays your exact rules on every day since 2019.</p>
 
-  <div class="banner" id="v2banner"><b>Ballast v2 is live on testnet.</b> Build a plan, then open a real vault on Base
-    Sepolia with free test USDC: the Reactive brain sees it and the first buy lands within seconds. Testnet only, not
-    audited. You need a little Base Sepolia ETH for gas (free from a faucet). The mainnet version waits for an audit.</div>
+  <div class="banner" id="v2banner"><b>Ballast v2 is live on testnet, and it never holds your money.</b> Your
+    USDC stays in your wallet: when a buy is due, the Reactive brain pulls exactly that buy, swaps it and sends the
+    BTC straight back to your wallet in the same transaction. Try it on Base Sepolia with free test USDC (you need a
+    little Base Sepolia ETH for gas). Testnet only, not audited.</div>
 
   <div class="card">
     <div class="form">
@@ -102,8 +103,9 @@
         <input id="heat" type="range" min="0" max="100" step="5" value="30">
       </div>
       <div>
-        <label for="cap">Monthly cap (USDC, 0 = none)</label>
+        <label for="cap">Monthly cap (USDC, 0 = automatic)</label>
         <input id="cap" type="number" min="0" step="10" value="0">
+        <div class="hint">The most a plan can ever pull from your wallet in 30 days. Automatic: its largest possible month.</div>
       </div>
       <div>
         <label for="start">Replay from</label>
@@ -141,23 +143,23 @@
     and pays that day's close plus 0.15% (0.1% protocol fee and the 0.05% pool fee). Real fills vary. Past prices do not
     predict future ones, and buying more in a falling market means putting more money in while it falls.</p>
 
-  <h2>Create the vault</h2>
+  <h2>Create the plan</h2>
   <div class="card">
     <div class="form">
       <div>
-        <label for="deposit">First deposit (USDC)</label>
+        <label for="deposit">Allow Ballast to pull up to (USDC)</label>
         <input id="deposit" type="number" min="0" step="1" value="200">
         <div class="hint" id="runway"></div>
       </div>
       <div>
         <label for="payout">Payout address (optional)</label>
         <input id="payout" type="text" placeholder="defaults to your wallet" spellcheck="false">
-        <div class="hint">Withdrawals only ever go here. Changing it later takes 48 hours and can be cancelled.</div>
+        <div class="hint">Every buy's BTC is sent here. Changing it later takes 48 hours and can be cancelled.</div>
       </div>
     </div>
     <div class="row2">
       <button id="mint">Get 1,000 test USDC</button>
-      <button class="primary" id="create" disabled>Approve and create vault</button>
+      <button class="primary" id="create" disabled>Approve and create plan</button>
       <span class="hint" id="createhint"></span>
     </div>
     <details style="margin-top:12px">
@@ -180,15 +182,15 @@ const NET = { name: "Base Sepolia", hex: "0x14a34", rpc: "https://base-sepolia-r
   scan: "https://sepolia.basescan.org/tx/", add: { chainId: "0x14a34", chainName: "Base Sepolia",
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: ["https://sepolia.base.org"],
     blockExplorerUrls: ["https://sepolia.basescan.org"] } };
-const HUB = "0xb87d5B69ad36e0E2Bd60b92EeeEd835216473d36";
-const USDC = "0xa626BB8050fF9761d8658C730Bf8e898Fce8380a";   // Ballast Test USDC (anyone can mint)
+const HUB = "0x7Bc7FBb393C6fcFa4f09C8Defd8215ac643276fC";   // PlanHub: holds no user funds
+const USDC = "0x617296f5E7174093a6EA7E4C68fe73cef2658d7c";   // Ballast Test USDC on Base Sepolia (anyone can mint)
 const ASSET_IDS = { BTC: 1, ETH: null };
-const TOPIC_CREATED = "0xfc0cab54bcc0986b3ddb4f916bed9c5802be63f7872257786fbb4201e1f3dd70";
+const TOPIC_CREATED = "0x411eba6b7f3a9a6773b793e54c677de95852e4b8354ff4d87ca74796b1484b6d";   // PlanCreated
 const TOPIC_BOUGHT = "0x900fb43860ce8d633d6c10277e6c7695e27e5c418efd7d747d6953964fd01c1f";
 
 const FEE = 0.0015;              // protocol 0.1% + pool 0.05%
-const CREATE_FEE = 1;            // USDC, VaultHub.createFee (anti-spam: each vault adds work to every round)
-const CAP_WINDOW = 30;           // days, as in VaultHub
+const CREATE_FEE = 1;            // USDC, PlanHub.createFee (anti-spam: each plan adds work to every round)
+const CAP_WINDOW = 30;           // days, as in PlanHub
 const MIN_BUY = 0.10;
 const DAY_MS = 86400000;
 
@@ -215,7 +217,7 @@ function series(asset) {
   return { d0: d.d0, close, e20, e50, e200, n };
 }
 
-// VaultHub.multiplierX100, in plain numbers.
+// PlanHub.multiplierX100, in plain numbers.
 function multX100(per, max, heat, distBps) {
   if (distBps < 0) return Math.min(max, 100 + Math.floor((-distBps * per) / 100));
   const threshold = heat * 100;
@@ -242,7 +244,7 @@ function simulate(p) {
       let want = 0, mult = 100;
       if (p.mode === 2) {
         // Gated: the period's USDC goes in either way; 1x is spent only while the trend is up, and a skipped
-        // period's USDC stays in the vault (VaultHub does not spend the backlog later).
+        // period's USDC is never pulled: it stays in the wallet (the hub does not buy the backlog later).
         out.ballast.put += p.amount;
         out.ballast.cash += p.amount;
         if (up) want = p.amount; else out.held++;
@@ -301,7 +303,7 @@ function render() {
   $("heatv").textContent = p.heat + "%";
   $("modehint").textContent = p.mode === 1
     ? "Always buys, sized by the dial."
-    : "Buys 1x only while the trend is up; a skipped period's USDC stays in the vault.";
+    : "Buys 1x only while the trend is up; a skipped period's USDC stays in your wallet.";
   for (const id of ["per", "max", "heat"]) $(id).disabled = p.mode === 2;
 
   const r = simulate(p);
@@ -427,19 +429,25 @@ function drawValue(r) {
   $("chartValue").innerHTML = g;
 }
 
-// ---------------------------------------------------------------- create vault
+// ---------------------------------------------------------------- create a plan
 
 const word = (n) => BigInt(n).toString(16).padStart(64, "0");
 const addrWord = (a) => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 const usdcUnits = (x) => BigInt(Math.round(x * 1e6));
 
-function planCalldata(p, deposit, payout) {
-  // createVault(uint32,(uint128,uint64,uint128,uint8,uint16,uint16,uint16),uint256,address): all static, so the
-  // tuple is encoded inline.
-  return "0x31648b36" + word(ASSET_IDS[p.asset] || 0) +
-    word(usdcUnits(p.amount)) + word(p.every * 86400) + word(usdcUnits(p.cap)) + word(p.mode) +
+// The cap a plan uses: the one you typed, or its largest possible month (base x biggest multiplier x buys in 30 days).
+function capOf(p) {
+  if (p.cap > 0) return p.cap;
+  return Math.ceil((p.amount * (p.mode === 2 ? 100 : p.max)) / 100 * Math.ceil(30 / p.every));
+}
+
+function planCalldata(p, payout) {
+  // createPlan(uint32,(uint128,uint64,uint128,uint8,uint16,uint16,uint16),address): all static, so the tuple is
+  // encoded inline. No deposit: buys are pulled from the wallet when due.
+  return "0x3efac648" + word(ASSET_IDS[p.asset] || 0) +
+    word(usdcUnits(p.amount)) + word(p.every * 86400) + word(usdcUnits(capOf(p))) + word(p.mode) +
     word(p.mode === 2 ? 0 : p.per) + word(p.mode === 2 ? 100 : p.max) + word(p.mode === 2 ? 0 : p.heat) +
-    word(usdcUnits(deposit)) + addrWord(payout || "0x0000000000000000000000000000000000000000");
+    addrWord(payout || "0x0000000000000000000000000000000000000000");
 }
 
 function approveCalldata(spender, deposit) {
@@ -455,29 +463,31 @@ function payoutValue() {
 function renderCreate(p) {
   const dep = Math.max(0, +$("deposit").value || 0);
   const r = simulate(p);
-  // Typical spend per period over the replay, so the runway reflects the dial, not just the base amount.
+  // Typical spend per period over the replay, so the estimate reflects the dial, not just the base amount.
   const per = r.buysN ? r.ballast.spent / Math.max(1, Math.floor((r.days.length - 1) / p.every) + 1) : p.amount;
   const usable = Math.max(0, dep - CREATE_FEE);
   const periods = per > 0 ? Math.floor(usable / per) : 0;
-  // Worst case: every period at the biggest multiplier, which is exactly when the vault should not run dry.
+  // Worst case: every period at the biggest multiplier.
   const worst = Math.floor(usable / ((p.amount * (p.mode === 2 ? 100 : p.max)) / 100));
   $("runway").textContent = dep >= CREATE_FEE
-    ? `About ${periods} ${periods === 1 ? "period" : "periods"} at this plan's average spend, but only ${worst} in a ` +
-      `long crash at the biggest buy. Anyone can top it up. Opening a vault costs ${CREATE_FEE} USDC.`
-    : `The first deposit must cover the ${CREATE_FEE} USDC opening fee.`;
+    ? `Your USDC stays in your wallet; each buy is pulled when it is due. This allowance covers about ${periods} ` +
+      `${periods === 1 ? "buy" : "buys"} at this plan's average size (${worst} at the biggest). Raise or revoke it any ` +
+      `time in your wallet. Opening a plan costs ${CREATE_FEE} USDC.`
+    : `The allowance must at least cover the ${CREATE_FEE} USDC opening fee.`;
   const po = payoutValue();
   const listed = ASSET_IDS[p.asset] != null;
   $("calldata").textContent =
-    `On ${NET.name}. 1. Test USDC.approve(${HUB}, ${dep} USDC)\n   ${approveCalldata(HUB, dep)}\n\n` +
-    `2. VaultHub.createVault(asset ${ASSET_IDS[p.asset]} = ${p.asset}, plan, ${dep} USDC, ${po.addr || "your wallet"})\n` +
-    `   amount ${p.amount} USDC, every ${p.every} days, cap ${p.cap || "none"}, ` +
+    `On ${NET.name}. 1. Test USDC.approve(${HUB}, ${dep} USDC): the most Ballast may ever pull\n` +
+    `   ${approveCalldata(HUB, dep)}\n\n` +
+    `2. PlanHub.createPlan(asset ${ASSET_IDS[p.asset]} = ${p.asset}, plan, ${po.addr || "your wallet"})\n` +
+    `   amount ${p.amount} USDC, every ${p.every} days, cap ${capOf(p)} USDC per 30 days, ` +
     (p.mode === 2 ? "Gated" : `Accumulate, +${(p.per / 100).toFixed(2)}x per 1%, max ${p.max / 100}x, ease above ${p.heat}%`) +
-    `\n   ${po.ok ? planCalldata(p, dep, po.addr) : "(payout address is not a valid address)"}`;
+    `\n   ${po.ok ? planCalldata(p, po.addr) : "(payout address is not a valid address)"}`;
   $("create").disabled = !listed || !po.ok || dep < CREATE_FEE;
   $("createhint").textContent = !listed ? "On testnet only BTC is listed: switch the asset to BTC."
     : !po.ok ? "Check the payout address."
-    : dep < CREATE_FEE ? `Deposit at least ${CREATE_FEE} USDC.`
-    : "Two wallet prompts on Base Sepolia: approve test USDC, then create.";
+    : dep < CREATE_FEE ? `Allow at least ${CREATE_FEE} USDC.`
+    : "Two wallet prompts on Base Sepolia: approve, then create the plan.";
 }
 
 async function rpc(method, params) {
@@ -525,7 +535,7 @@ async function mintTest() {
     const hash = await ethereum.request({ method: "eth_sendTransaction",
       params: [{ from, to: USDC, data: "0x40c10f19" + addrWord(from) + word(1000_000000) }] });
     await receipt(hash, log, "Mint");
-    log(`1,000 test USDC is in your wallet (${link(hash)}). Now approve and create the vault.`);
+    log(`1,000 test USDC is in your wallet (${link(hash)}). Now approve and create the plan.`);
   } catch (e) {
     log("Stopped: " + (e && e.message ? e.message : e));
   }
@@ -536,21 +546,24 @@ async function create() {
   const log = (m) => { $("txlog").innerHTML = m; };
   try {
     const from = await connect(log);
-    const bal = BigInt(await rpc("eth_call", [{ to: USDC, data: "0x70a08231" + addrWord(from) }, "latest"]));
-    if (bal < usdcUnits(dep)) return log("Not enough test USDC in this wallet: press <b>Get 1,000 test USDC</b> first.");
-    log("Approve the test USDC deposit in your wallet...");
+    const usdcBal = async () => BigInt(await rpc("eth_call", [{ to: USDC, data: "0x70a08231" + addrWord(from) }, "latest"]));
+    if (await usdcBal() < usdcUnits(CREATE_FEE + p.amount)) {
+      return log("Not enough test USDC in this wallet for the opening fee and a first buy: press <b>Get 1,000 test USDC</b> first.");
+    }
+    log("Approve the allowance in your wallet (the most Ballast may ever pull)...");
     const ap = await ethereum.request({ method: "eth_sendTransaction",
       params: [{ from, to: USDC, data: approveCalldata(HUB, dep) }] });
     await receipt(ap, log, "Approval");
-    log("Confirm the vault in your wallet...");
+    const before = await usdcBal();
+    log("Confirm the plan in your wallet...");
     const hash = await ethereum.request({ method: "eth_sendTransaction",
-      params: [{ from, to: HUB, data: planCalldata(p, dep, po.addr) }] });
-    const rc = await receipt(hash, log, "Vault");
+      params: [{ from, to: HUB, data: planCalldata(p, po.addr) }] });
+    const rc = await receipt(hash, log, "Plan");
     const ev = rc.logs.find((l) => l.topics[0] === TOPIC_CREATED && l.address.toLowerCase() === HUB.toLowerCase());
     const id = ev ? BigInt(ev.topics[1]) : null;
     const t0 = Number((await rpc("eth_getBlockByNumber", [rc.blockNumber, false])).timestamp);
-    const opened = `Vault ${id} opened (${link(hash)}).`;
-    // The brain on Reactive reacts to VaultCreated and asks the hub to buy for this vault.
+    const opened = `Plan ${id} opened (${link(hash)}).`;
+    // The brain on Reactive reacts to PlanCreated and asks the hub to buy for this plan.
     for (let i = 0; i < 120; i++) {
       const logs = await rpc("eth_getLogs", [{ address: HUB, fromBlock: rc.blockNumber,
         topics: [TOPIC_BOUGHT, "0x" + id.toString(16).padStart(64, "0")] }]).catch(() => []);
@@ -558,14 +571,14 @@ async function create() {
         const b = logs[0], t1 = Number((await rpc("eth_getBlockByNumber", [b.blockNumber, false])).timestamp);
         const usd = Number(BigInt("0x" + b.data.slice(2, 66))) / 1e6, btc = Number(BigInt("0x" + b.data.slice(66, 130))) / 1e8;
         const mult = Number(BigInt("0x" + b.data.slice(130, 194))) / 100;
-        return log(`${opened} <b>First buy ${t1 - t0} s later</b>, with no keeper: ${usd.toFixed(2)} test USDC to ` +
-          `${btc.toFixed(8)} test BTC at ${mult.toFixed(2)}x (${link(b.transactionHash)}). Reactive saw the vault open and ` +
-          `sent the buy. Later buys follow your cadence.`);
+        return log(`${opened} <b>First buy ${t1 - t0} s later</b>, with no keeper: ${usd.toFixed(2)} test USDC pulled from ` +
+          `your wallet at ${mult.toFixed(2)}x, ${btc.toFixed(8)} test BTC delivered to ${po.addr ? "your payout address" : "your wallet"} ` +
+          `(${link(b.transactionHash)}). Ballast held nothing before or after. Later buys follow your cadence.`);
       }
       log(`${opened} Waiting for Reactive to serve it... ${i * 2}s`);
       await sleep(2000);
     }
-    log(`${opened} No buy yet: if another vault opened in the last minute, yours joins the next round (about 2 hours).`);
+    log(`${opened} No buy yet: if another plan opened in the last minute, yours joins the next round (about 2 hours).`);
   } catch (e) {
     log("Stopped: " + (e && e.message ? e.message : e));
   }
