@@ -72,6 +72,18 @@
   </div>
   <div id="loops"></div>
 
+  <h2>v2 on testnet: a vault opens, Reactive buys</h2>
+  <p class="s" style="margin:-4px 0 12px">One shared brain on Reactive Lasna serves every vault in a hub on Base Sepolia.
+    Opening a vault is the trigger: no keeper, no waiting for the next tick. Testnet only, not audited.
+    <a href="plan.html">Open your own vault</a>.</p>
+  <div class="grid" style="margin-bottom:12px">
+    <div class="card"><div class="k">Vaults opened</div><div class="v" id="v2n">...</div><div class="s" id="v2served"></div></div>
+    <div class="card"><div class="k">Open to first buy</div><div class="v" id="v2lat">...</div><div class="s">median, across chains</div></div>
+    <div class="card"><div class="k">Batches run</div><div class="v" id="v2rounds">...</div><div class="s">each one a Reactive callback</div></div>
+  </div>
+  <div id="v2status" class="s">Reading Base Sepolia...</div>
+  <div id="v2loops"></div>
+
   <p class="note">How to read this: a blue step happened on Reactive Network (the decision), a green step on Base (the
     execution). Elapsed time runs from the Reactive block to the Base block. Reactive is only as current as the feeds it
     reads and the origin chain's finality. Contracts:
@@ -281,6 +293,82 @@ $("filters").addEventListener("click", (e) => {
 });
 
 main().catch((e) => { $("status").textContent = "Could not read the chains right now: " + e.message + ". Reload to retry."; });
+
+// ---------------------------------------------------------------- v2 on testnet
+
+const V2 = {
+  rpc: "https://base-sepolia-rpc.publicnode.com", scan: "https://sepolia.basescan.org/tx/",
+  hub: "0xb87d5B69ad36e0E2Bd60b92EeeEd835216473d36", brain: "0x6A72B29fb883c68dAaf4b22E576F2664b47401a3",
+  from: 66720000, span: 50000,                      // deployment block; the RPC's getLogs range limit
+  created: "0xfc0cab54bcc0986b3ddb4f916bed9c5802be63f7872257786fbb4201e1f3dd70",
+  bought: "0x900fb43860ce8d633d6c10277e6c7695e27e5c418efd7d747d6953964fd01c1f",
+  batch: "0x6d4d3f0e3d7c253c0382195f4c0030cffdfbe002fb68aa6ef93acff1290f9012",
+};
+
+async function v2rpc(method, params) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(V2.rpc, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      const j = await r.json();
+      if (!j.error) return j.result;
+    } catch (e) { /* retry */ }
+    await new Promise((ok) => setTimeout(ok, 500 * (attempt + 1)));
+  }
+  throw new Error("Base Sepolia RPC unavailable");
+}
+
+async function v2main() {
+  const head = Number(await v2rpc("eth_blockNumber", []));
+  const logs = [];
+  for (let b = V2.from; b <= head; b += V2.span) {
+    const to = Math.min(head, b + V2.span - 1);
+    logs.push(...await v2rpc("eth_getLogs", [{ address: V2.hub, fromBlock: "0x" + b.toString(16),
+      toBlock: "0x" + to.toString(16), topics: [[V2.created, V2.bought, V2.batch]] }]));
+    $("v2status").textContent = `Reading Base Sepolia... ${Math.round(((to - V2.from) / Math.max(1, head - V2.from)) * 100)}%`;
+  }
+  const vaults = {};
+  let batches = 0;
+  for (const l of logs) {
+    if (l.topics[0] === V2.batch) { batches++; continue; }
+    const id = BigInt(l.topics[1]).toString();
+    vaults[id] = vaults[id] || { id };
+    if (l.topics[0] === V2.created && !vaults[id].open) vaults[id].open = l;
+    if (l.topics[0] === V2.bought && !vaults[id].first) vaults[id].first = l;
+  }
+  const list = Object.values(vaults).filter((v) => v.open).sort((x, y) => Number(y.id) - Number(x.id));
+  const times = {};
+  const at = async (n) => (times[n] = times[n] || Number((await v2rpc("eth_getBlockByNumber", [n, false])).timestamp));
+  for (const v of list) {
+    v.t0 = await at(v.open.blockNumber);
+    if (v.first) v.t1 = await at(v.first.blockNumber);
+  }
+  const served = list.filter((v) => v.first);
+  const lat = served.map((v) => v.t1 - v.t0).sort((x, y) => x - y);
+  $("v2n").textContent = list.length;
+  $("v2served").textContent = `${served.length} bought so far`;
+  $("v2lat").textContent = lat.length ? `${lat[Math.floor((lat.length - 1) / 2)]} s` : "n/a";
+  $("v2rounds").textContent = batches;
+  $("v2status").textContent = `Read at ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC from the hub on Base Sepolia.`;
+  const tx = (h) => `<a href="${V2.scan}${h}"><code>${h.slice(0, 10)}...${h.slice(-4)}</code></a>`;
+  $("v2loops").innerHTML = list.slice(0, 20).map((v) => {
+    const d = v.first ? v.first.data : null;
+    const usd = d ? Number(BigInt("0x" + d.slice(2, 66))) / 1e6 : 0, btc = d ? Number(BigInt("0x" + d.slice(66, 130))) / 1e8 : 0;
+    const mult = d ? Number(BigInt("0x" + d.slice(130, 194))) / 100 : 0;
+    return `<div class="loop"><div class="loop-head"><span class="loop-title">Vault ${v.id}</span><span class="when">${utc(v.t0)} . ${
+      v.first ? `<span class="elapsed">${v.t1 - v.t0} s</span> open to first buy` : `<span class="elapsed">waiting for its first buy</span>`}</span></div>
+      <div class="steps">
+        <div class="dot b"></div><div class="step"><span class="chain">Base Sepolia</span>Vault opened (VaultCreated). ${tx(v.open.transactionHash)}</div>
+        <div class="dot r"></div><div class="step"><span class="chain">Reactive Lasna</span>The brain sees the event and requests a buy for this vault.
+          <a href="https://lasna.reactscan.net/address/${V2.brain}">Brain's transactions</a></div>
+        <div class="dot ${v.first ? "b" : "x"}"></div><div class="step"><span class="chain">Base Sepolia</span>${v.first
+          ? `First buy: ${usd.toFixed(2)} test USDC to ${btc.toFixed(8)} test BTC at ${mult.toFixed(2)}x. ${tx(v.first.transactionHash)}`
+          : "Not yet: it joins the next batch or round."}</div>
+      </div></div>`;
+  }).join("") || `<p class="s">No vaults yet.</p>`;
+}
+
+v2main().catch((e) => { $("v2status").textContent = "Could not read Base Sepolia right now: " + e.message + ". Reload to retry."; });
 </script>
 </body>
 </html>
