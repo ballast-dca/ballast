@@ -10,6 +10,14 @@ Ships take on ballast to stay steady in rough seas. Ballast does the same for a 
 
 **Live dashboard:** https://ballast-dca.github.io/ballast/
 
+**Verify it in 2 minutes**
+
+| | Status | Check it |
+|---|---|---|
+| v1: weekly BTC buys | **Live on mainnet** (Reactive + Base) since Nov 27 | [dashboard](https://ballast-dca.github.io/ballast/) . [proof of execution](https://ballast-dca.github.io/ballast/explorer.html): every decision on Reactive paired with its swap on Base, read live . [first loop's 4 transactions](#the-first-live-loop-weekly-buy-at-195x-btc-19-below-its-200-day-average) |
+| v2: a vault for anyone | **Live on testnet** (Lasna + Base Sepolia), unaudited | [open your own vault](https://ballast-dca.github.io/ballast/plan.html) with free test USDC and watch the first buy land seconds later . [v2 loops in the explorer](https://ballast-dca.github.io/ballast/explorer.html) . [design and security review](https://github.com/ballast-dca/ballast/blob/v2/docs/V2_DESIGN.md) |
+| Known issue | v1's daily MarketMood update never lands (gas limit too low); the weekly loop is unaffected | [details](#limits) |
+
 Ballast is a weekly dollar-cost-averaging plan for BTC that runs entirely on-chain, with no server, no bot and no keys online. A reactive contract on [Reactive Network](https://reactive.network) watches the Chainlink BTC/USD feed on Base, computes the 200-day average and trend indicators on-chain, and tells an executor on Base how much to buy each week: more when BTC is cheap relative to its long-term average, less when it is overheated.
 
 > Ballast turns "be greedy when others are fearful" into a contract that cannot flinch.
