@@ -33,9 +33,11 @@ forge build
   --constructor-args $BASE_ID 0x0000000000000000000000000000000000000000 | addr)
 echo "BallastBrainV2 (Lasna): $BRAIN"
 
-USDC=$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test USDC" tUSDC 6)
-TBTC=$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test BTC" tBTC 8)
-POOL=$(base script/v2/TestnetMocks.sol:OraclePool --constructor-args "$USDC" "$TBTC" true $FEED)
+# Set TUSDC, TBTC and POOL to reuse the test tokens and pool of an earlier run (a hub upgrade needs only a new hub
+# and brain: a brain is wired to one hub for life).
+USDC=${TUSDC:-$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test USDC" tUSDC 6)}
+TBTC=${TBTC:-$(base script/v2/TestnetMocks.sol:TestToken --constructor-args "Ballast Test BTC" tBTC 8)}
+POOL=${POOL:-$(base script/v2/TestnetMocks.sol:OraclePool --constructor-args "$USDC" "$TBTC" true $FEED)}
 HUB=$(base src/v2/PlanHub.sol:PlanHub --constructor-args $PROXY "$USDC")
 echo "tUSDC $USDC  tBTC $TBTC  pool $POOL  PlanHub $HUB (Base Sepolia)"
 

@@ -242,6 +242,27 @@ Unichain and Robinhood Chain (registry read Nov 30, 2026). The same hub can be d
 native USDC, Chainlink feeds and deep pools; each deployment gets its own brains, all on Reactive. A brain is cheap
 (about 0.38 REACT a day), so more chains and assets mean more REACT consumed, not more servers.
 
+## Second internal review: the no-custody PlanHub (Dec 3, 2026)
+
+A fresh adversarial review of `PlanHub` and `MarketMoodLite`, written after the first audit. No way was found
+for an attacker, a payout address, a pool callback or the timelocked admin to take user funds. Findings were
+proved with forge tests; the fixed hub is redeployed on Base Sepolia with a new brain on Lasna, and the tests
+are now regressions (`test/v2/AdversarialReview.t.sol`).
+
+- **High, fixed: one plan could stall every plan of its asset.** A batch is atomic, so a plan that can never
+  be filled (too large for the pool's slippage guard, or paying out to an address the token refuses) failed
+  its whole batch every round without being charged, and the brain ended the round on that failure. Now a
+  failed batch emits `BatchFailed` and a `BatchDone` that moves the round on, a payout that cannot receive is
+  paid to the plan's owner instead (`PayoutRedirected`), and the guardian can quarantine a plan
+  (`setPlanQuarantined`): it is never pulled from and its owner keeps every cent. Live-pool gas: 113k a plan.
+- **Medium, open: the plan list only grows.** Paused and abandoned plans are still walked every round. The
+  create fee limits spam; the due-time index on the roadmap removes the cost.
+- **Low, documented: the cap is per fixed 30-day window,** so up to 2x the cap can be pulled across a window
+  boundary. **Low, documented: the 48-hour payout delay is a convenience,** since a key holder can open a new
+  plan instead. **Low, fixed: the hub itself can no longer be a payout.**
+- **Low, documented (MarketMoodLite, mainnet):** an update with a day far in the future would freeze later
+  updates. The live brain derives the day from block time, so it does not send one.
+
 ## Internal audit (Dec 1, 2026)
 
 An internal adversarial review, not a substitute for an external audit. Every finding below was proved with a

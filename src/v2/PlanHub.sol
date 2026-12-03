@@ -9,8 +9,9 @@ pragma solidity ^0.8.29;
 //   2. pulls exactly that buy from the owner's wallet (within the owner's allowance to this contract),
 //   3. swaps the batch total in one Uniswap v3 swap guarded by the Chainlink price and the L2 sequencer feed,
 //   4. sends each plan's share of the asset straight to its payout address and the fees straight to the treasury.
-// If anything in the batch fails, every pull in it reverts too: nothing is taken. Between transactions the hub's
-// token balances are zero. The worst a bug or a bad brain can do is mis-size a buy inside a plan's own limits.
+// If anything in the batch fails, every pull in it reverts too: nothing is taken, and the round moves on to the next
+// batch. A payout address that cannot receive gets the plan's share sent to its owner instead, and the guardian can
+// quarantine a plan that keeps failing its batch. Between transactions the hub's token balances are zero. The worst a bug or a bad brain can do is mis-size a buy inside a plan's own limits.
 // Design: docs/V2_DESIGN.md.
 
 import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
@@ -50,6 +51,7 @@ contract PlanHub is AbstractCallback {
     error SequencerDown(uint256 since_);
     error BadListing();
     error BadCallback(int256 usdcDelta_, int256 assetDelta_);
+    error BadPayout(address payout_);
 
     event AssetListed(uint32 indexed assetId_, address token_, address pool_, address oracle_, address brain_);
     event AssetBrainSet(uint32 indexed assetId_, address brain_);
@@ -58,6 +60,8 @@ contract PlanHub is AbstractCallback {
     event PlanCreated(uint256 indexed planId_, address indexed owner_, uint32 indexed assetId_, uint256 amount_,
         uint64 interval_, uint8 mode_);
     event PlanUpdated(uint256 indexed planId_);
+    event PlanQuarantined(uint256 indexed planId_, bool quarantined_);
+    event PayoutRedirected(uint256 indexed planId_, address indexed payout_, address indexed owner_);
     event PayoutRequested(uint256 indexed planId_, address indexed payout_, uint256 readyAt_);
     event PayoutChanged(uint256 indexed planId_, address indexed payout_);
     event PayoutCancelled(uint256 indexed planId_);
@@ -71,13 +75,15 @@ contract PlanHub is AbstractCallback {
         uint256 price_, uint256 updatedAt_);
     event Skipped(uint32 indexed assetId_, uint256 indexed round_, uint256 cursor_, uint8 reason_,
         uint256 price_, uint256 updatedAt_);
+    // The batch reverted (nothing was taken, its plans stay due); a BatchDone follows so the round moves on.
+    event BatchFailed(uint32 indexed assetId_, uint256 indexed round_, uint256 cursor_, bytes4 error_);
 
     uint8 public constant ACCUMULATE = 1;   // always buy, sized by the dial
     uint8 public constant GATED = 2;        // buy only while the trend is up
 
     uint8 public constant DUPLICATE = 1;
     uint8 public constant PAUSED = 2;
-    uint8 public constant BATCH_FAILED = 3;
+    uint8 public constant BATCH_FAILED = 3;   // no longer emitted as a Skipped reason: see BatchFailed
     uint8 public constant BREAKER = 4;
 
     uint256 public constant MAX_FEE_BPS = 50;
@@ -122,6 +128,7 @@ contract PlanHub is AbstractCallback {
         uint128 monthlyCap;        //         USDC per 30 days: required, it bounds every pull
         uint128 spentInWindow;     // slot 3
         uint64 payoutReadyAt;      //         pending payout change: usable from this time
+        bool quarantined;          //         set by the guardian: never bought until released
         address payout;            // slot 4, where bought assets go
         address pendingPayout;     // slot 5
     }
@@ -206,6 +213,7 @@ contract PlanHub is AbstractCallback {
         uint256 fee = createFee;
         if (fee > 0 && !IERC20P(usdc).transferFrom(msg.sender, treasury, fee)) revert TransferFailed();
         id = ++planCount;
+        if (payout_ == address(this)) revert BadPayout(payout_);
         PlanState storage p = plans[id];
         p.owner = msg.sender;
         p.assetId = assetId_;
@@ -219,7 +227,7 @@ contract PlanHub is AbstractCallback {
 
     /// @notice Start a payout change. It can be applied after PAYOUT_DELAY and cancelled any time before.
     function requestPayout(uint256 id_, address payout_) external onlyPlanOwner(id_) {
-        if (payout_ == address(0)) revert BadPlan();
+        if (payout_ == address(0) || payout_ == address(this)) revert BadPayout(payout_);
         PlanState storage p = plans[id_];
         p.pendingPayout = payout_;
         p.payoutReadyAt = uint64(block.timestamp) + PAYOUT_DELAY;
@@ -270,9 +278,14 @@ contract PlanHub is AbstractCallback {
         try this.runBatch(assetId, round, distanceBps, trendUp, cursor) returns (uint256 next, bool more) {
             batchDone[key] = true;
             emit BatchDone(assetId, round, next, more, price, at);
-        } catch {
-            // Every pull in the batch reverted with it: nothing was taken, every plan is still due.
-            emit Skipped(assetId, round, cursor, BATCH_FAILED, price, at);
+        } catch (bytes memory err) {
+            // Every pull in the batch reverted with it: nothing was taken, every plan in it is still due. Report
+            // the failure and move the round on, so one failing batch cannot stall the batches after it.
+            emit BatchFailed(assetId, round, cursor, err.length >= 4 ? bytes4(err) : bytes4(0));
+            uint256 len = _assetPlans[assetId].length;
+            uint256 next = cursor + batchSize;
+            if (next > len) next = len;
+            emit BatchDone(assetId, round, next, next < len, price, at);
         }
     }
 
@@ -347,7 +360,7 @@ contract PlanHub is AbstractCallback {
         for (uint256 k = 0; k < b_.n; k++) {
             uint256 share = k + 1 == b_.n ? out_ - given : (out_ * b_.nets[k]) / b_.total;
             given += share;
-            _send(a_.token, plans[b_.ids[k]].payout, share);
+            _deliver(a_.token, b_.ids[k], share);
             emit Bought(b_.ids[k], round_, b_.nets[k] + b_.fees[k], share, b_.mults[k], b_.fees[k]);
         }
     }
@@ -374,8 +387,7 @@ contract PlanHub is AbstractCallback {
 
     // ---------------------------------------------------------------- admin
 
-    /// @notice List an asset. Only plain ERC-20 tokens (no transfer hooks), so paying out cannot be blocked by a
-    /// payout address.
+    /// @notice List an asset. Only plain ERC-20 tokens (no transfer hooks): a payout cannot call back into the hub.
     function listAsset(address token_, address pool_, address oracle_, address brain_, uint8 decimals_,
         bool usdcIsToken0_, uint16 slippageBps_) external onlyAdmin returns (uint32 id)
     {
@@ -432,6 +444,15 @@ contract PlanHub is AbstractCallback {
     function setPaused(bool paused_) external {
         if (msg.sender != guardian && msg.sender != admin) revert NotGuardian(msg.sender);
         paused = paused_;
+    }
+
+    /// @notice The guardian (or admin) holds back one plan, e.g. one whose buys keep failing its batch. A
+    /// quarantined plan is never pulled from or bought for; the owner keeps every cent and can still pause it.
+    function setPlanQuarantined(uint256 id_, bool quarantined_) external {
+        if (msg.sender != guardian && msg.sender != admin) revert NotGuardian(msg.sender);
+        if (plans[id_].owner == address(0)) revert BadPlan();
+        plans[id_].quarantined = quarantined_;
+        emit PlanQuarantined(id_, quarantined_);
     }
 
     function resetBreaker(uint32 assetId_) external {
@@ -524,7 +545,7 @@ contract PlanHub is AbstractCallback {
         returns (uint256 net, uint256 mult, uint256 fee)
     {
         PlanState storage p = plans[id_];
-        if (p.paused || block.timestamp < p.nextDue) return (0, 0, 0);
+        if (p.paused || p.quarantined || block.timestamp < p.nextDue) return (0, 0, 0);
         // Schedule the next period first: a missed or unfunded period is not bought twice.
         uint256 due = uint256(p.nextDue) + p.interval;
         if (due <= block.timestamp) due = block.timestamp + p.interval;
@@ -573,6 +594,20 @@ contract PlanHub is AbstractCallback {
         (bool ok, bytes memory ret) =
             usdc.call(abi.encodeCall(IERC20P.transferFrom, (owner_, address(this), amount_)));
         return ok && (ret.length == 0 || (ret.length >= 32 && abi.decode(ret, (bool))));
+    }
+
+    /// @dev Pay a plan's share to its payout address. If that address cannot receive (e.g. frozen by the token's
+    /// issuer), the share goes to the plan's owner instead, so one payout cannot fail the whole batch.
+    function _deliver(address token_, uint256 id_, uint256 amount_) internal {
+        if (amount_ == 0) return;
+        PlanState storage p = plans[id_];
+        address payout = p.payout;
+        (bool ok, bytes memory ret) = token_.call(abi.encodeCall(IERC20P.transfer, (payout, amount_)));
+        if (ok && (ret.length == 0 || (ret.length >= 32 && abi.decode(ret, (bool))))) return;
+        address owner = p.owner;
+        if (payout == owner) revert TransferFailed();
+        _send(token_, owner, amount_);
+        emit PayoutRedirected(id_, payout, owner);
     }
 
     function _send(address token_, address to_, uint256 amount_) internal {
