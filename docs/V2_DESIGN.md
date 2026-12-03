@@ -174,6 +174,24 @@ module is separate from the hub and comes after the core is audited.
 
 Withdrawals work even while execution is paused.
 
+## Live on testnet (Dec 3, 2026 UTC)
+
+BallastBrainV2 on Reactive Lasna, VaultHub on Base Sepolia with test tokens and a pool that fills at the live
+Chainlink BTC/USD price on Base Sepolia (`script/v2/deploy_testnet.sh`, optimized `v2` build profile).
+
+- BallastBrainV2 (Lasna): `0x6A72B29fb883c68dAaf4b22E576F2664b47401a3`
+- VaultHub (Base Sepolia): `0xb87d5B69ad36e0E2Bd60b92EeeEd835216473d36`
+
+The first vault's loop, from block timestamps:
+
+1. Vault opened, `VaultCreated` on Base Sepolia, 02:45:56 UTC:
+   [`0x882ea597...8cba`](https://sepolia.basescan.org/tx/0x882ea5974a3f62f39f974d3f39db65b5ed60046e6effd612894d56664a118cba)
+2. The brain reacts on Lasna in the same second and requests a batch starting at that vault:
+   [`0x180f8853...d31a`](https://lasna.reactscan.net/tx/0x180f88535b8e7fe9560589eedf15d2c195a8c0804c4e003d043433530b88d31a)
+3. First buy on Base Sepolia **2 seconds** after the vault opened: 20 tUSDC (2x the 10 base, BTC about 20% under
+   its 200-day average) for 0.00033663 tBTC, `BatchDone` in
+   [`0xe89fd12d...2202`](https://sepolia.basescan.org/tx/0xe89fd12d59902719addef7a2a5057920e1833937c572628ebf6832af2a0c2202)
+
 ## Trust and failure review (Dec 1, 2026)
 
 Who can do what, and what the worst case is:
@@ -241,9 +259,8 @@ forge test before the fix, and each has a regression test now (`test/v2/AuditFix
 
 1. VaultHub with mock pool and oracle tests, fuzzed invariants. (done)
 2. Fork tests against the real cbBTC/USDC and WETH/USDC pools and Chainlink feeds on Base. (done)
-3. BallastBrainV2 on Reactive. (written; 15 loop tests run brain, callback proxy and hub together,
-   relaying callbacks and hub events the way the network does; `check_rc_source` clean; callback
-   overhead confirmed from the docs). Next: testnet end to end.
+3. BallastBrainV2 on Reactive. (written; loop tests run brain, callback proxy and hub together;
+   `check_rc_source` clean; live on Lasna and Base Sepolia since Dec 3, 2026, first loop 2 seconds)
 4. Dashboard v2: `docs/plan.html`, a plan builder that replays the exact hub and brain rules on daily
    closes since 2019 against plain DCA, and builds the approve and `createVault` calldata (checked byte for
    byte against `cast`). The create button stays off until the hub address is filled in. (built)

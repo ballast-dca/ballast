@@ -22,11 +22,13 @@ BRAIN_RESERVE=${BRAIN_RESERVE:-1.2ether}                # lREACT reserves: about
 HUB_RESERVE=${HUB_RESERVE:-0.001ether}                  # Base Sepolia ETH for callback fees
 
 addr() { grep -oE 'Deployed to: 0x[0-9a-fA-F]{40}' | awk '{print $3}'; }
-base() { forge create "$@" --broadcast --rpc-url "$BASE_RPC" "${SIGN[@]}" | addr; }
+# Flags go before the contract: --constructor-args takes every argument after it.
+base() { forge create --broadcast --rpc-url "$BASE_RPC" "${SIGN[@]}" "$@" | addr; }
 
 forge build
 
-BRAIN=$(forge create src/v2/BallastBrainV2.sol:BallastBrainV2 --broadcast --rpc-url "$LASNA_RPC" \
+# Set BRAIN to reuse a brain already deployed (for example after a failed run).
+[ -n "${BRAIN:-}" ] || BRAIN=$(forge create src/v2/BallastBrainV2.sol:BallastBrainV2 --broadcast --rpc-url "$LASNA_RPC" \
   --chain-id 5318007 "${SIGN[@]}" --value "$BRAIN_FUND" \
   --constructor-args $BASE_ID 0x0000000000000000000000000000000000000000 | addr)
 echo "BallastBrainV2 (Lasna): $BRAIN"
