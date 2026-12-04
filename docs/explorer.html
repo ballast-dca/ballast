@@ -99,7 +99,7 @@ const REACTIVE = { rpcs: ["https://mainnet-rpc.rnk.dev/"], scan: "https://reacts
 const BASE = { rpcs: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"], scan: "https://basescan.org/tx/" };
 const BRAIN = "0x1F013aED0ad6069aE1340Df39c95EC1d34B7A205";
 const EXECUTOR = "0x617296f5E7174093a6EA7E4C68fe73cef2658d7c";
-const MOOD = "0x6F9d5d4ce09755DF50281baf66043C069Aeb4964";
+const MOOD = "0x9B4C68BA14093C7128Fd69bf6DAc60639B93Ac78";   // MarketMoodLite fed by MoodRelay (Dec 4); the brain's own 200k callback never lands
 const SYSTEM = "0x8888888888888888888888888888888888888888";
 const REACTIVE_FROM = 10555000;            // just before the brain's deployment
 const REACTIVE_SPAN = 30000;               // the Reactive RPC's getLogs range limit
@@ -280,7 +280,7 @@ function draw() {
           ? `${exec}. Block ${l.base.block.toLocaleString("en-US")}, ${link(BASE, l.base.tx)}`
           : l.kind === "mood" ? `Not delivered. Known issue: this callback's gas limit (200k) is below what Reactive's
             callback proxy on Base needs to forward it (about 220k), so the proxy reverts before reaching the recipient.
-            The buy loop has 600k and works.`
+            The buy loop has 600k and works. Since Dec 4 a separate relay contract re-sends it with 400k.`
           : "Not found near the expected time."}</div>
       </div></div>`;
   }).join("") || `<p class="s">No loops of this kind yet.</p>`;

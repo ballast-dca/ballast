@@ -266,6 +266,8 @@ are now regressions (`test/v2/AdversarialReview.t.sol`).
   the callback proxy reverting `InsufficientGas(115093, 133409)` before it calls the recipient: the proxy
   needs about 133k available at its own check, so any callback needs a limit of roughly 220k or more. v2's
   floors (1M, 250k) clear it; v1's constant 200k cannot be changed without a new brain.
+  For v1 we added `MoodRelay` instead of redeploying: a reactive contract that subscribes to the brain's
+  `DailyClose` on Reactive itself and re-sends `setMood` at 400k to a MarketMoodLite that accepts only it.
 
 ## Internal audit (Dec 1, 2026)
 
