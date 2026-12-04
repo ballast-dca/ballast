@@ -278,8 +278,9 @@ function draw() {
         <div class="dot r"></div><div class="step"><span class="chain">Reactive</span>${decide}. Block ${l.rBlock.toLocaleString("en-US")}, ${link(REACTIVE, l.rTx)}</div>
         <div class="dot ${l.base ? "b" : "x"}"></div><div class="step"><span class="chain">Base</span>${l.base
           ? `${exec}. Block ${l.base.block.toLocaleString("en-US")}, ${link(BASE, l.base.tx)}`
-          : l.kind === "mood" ? `Not delivered. Known issue: this callback's gas limit (200k) leaves about 42k after
-            Reactive's proxy keeps its share, and publishing the mood needs about 210k. The buy loop has 600k and works.`
+          : l.kind === "mood" ? `Not delivered. Known issue: this callback's gas limit (200k) is below what Reactive's
+            callback proxy on Base needs to forward it (about 220k), so the proxy reverts before reaching the recipient.
+            The buy loop has 600k and works.`
           : "Not found near the expected time."}</div>
       </div></div>`;
   }).join("") || `<p class="s">No loops of this kind yet.</p>`;

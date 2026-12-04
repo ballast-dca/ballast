@@ -262,6 +262,10 @@ are now regressions (`test/v2/AdversarialReview.t.sol`).
   plan instead. **Low, fixed: the hub itself can no longer be a payout.**
 - **Low, documented (MarketMoodLite, mainnet):** an update with a day far in the future would freeze later
   updates. The live brain derives the day from block time, so it does not send one.
+  Update Dec 4: no update reaches MarketMoodLite at all. Replaying the brain's 200k-gas delivery on Base shows
+  the callback proxy reverting `InsufficientGas(115093, 133409)` before it calls the recipient: the proxy
+  needs about 133k available at its own check, so any callback needs a limit of roughly 220k or more. v2's
+  floors (1M, 250k) clear it; v1's constant 200k cannot be changed without a new brain.
 
 ## Internal audit (Dec 1, 2026)
 
