@@ -10,7 +10,7 @@ Ballast is a weekly dollar-cost-averaging plan for BTC that runs entirely on-cha
 
 Built for the Reactive Omni Buildathon, track **Set It and Forget It**.
 
-**Buildathon entry:** https://dorahacks.io/build/52089 . **Demo video (2:54, updated Dec 5 with v2):** https://youtu.be/ZG7wjBfLIkY . **Live dashboard:** https://ballast-dca.github.io/ballast/
+**Buildathon entry:** https://dorahacks.io/build/52089 . **Demo video (2:55, updated Dec 5 with v2):** https://youtu.be/ZG7wjBfLIkY . **Live dashboard:** https://ballast-dca.github.io/ballast/
 
 **Verify it in 2 minutes**
 
